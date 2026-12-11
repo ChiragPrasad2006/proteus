@@ -581,5 +581,214 @@ class TestBlindReview(unittest.TestCase):
         self.assertTrue(report_path.exists())
 
 
+class TestMetricsRunIdStamping(unittest.TestCase):
+    """``eval.metrics`` must stamp every output with the run it describes."""
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="eval_metrics_runid_"))
+        self.run_path = self.temp_dir / "live_run.json"
+        run_data = {
+            "run_id": "run42abc",
+            "mode": "dry-run",
+            "results": [
+                {
+                    "scenario_id": "casual_1on1_001",
+                    "config_name": "proteus",
+                    "draft": "Hey Sam,\n\nFriday deploy is on track.\n\nBest,\nAlex",
+                    "audience_type": "1on1_private",
+                    "confidence_level": "high",
+                    "resolution_meta": {},
+                    "latency_ms": 10,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+        }
+        self.run_path.write_text(json.dumps(run_data), encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_explicit_output_still_works_and_carries_run_id(self):
+        out = self.temp_dir / "metrics_explicit.json"
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "eval.metrics",
+                "--run", str(self.run_path),
+                "--scenarios", str(REPO_ROOT / "eval" / "scenarios.json"),
+                "--output", str(out),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(data["run_id"], "run42abc")
+        self.assertEqual(data["source_run"], str(self.run_path))
+
+    def test_default_output_is_metrics_run_id_json(self):
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "eval.metrics",
+                "--run", str(self.run_path),
+                "--scenarios", str(REPO_ROOT / "eval" / "scenarios.json"),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        default = REPO_ROOT / "eval" / "results" / "metrics_run42abc.json"
+        self.assertTrue(default.exists(), f"expected {default}")
+        try:
+            self.assertEqual(
+                json.loads(default.read_text(encoding="utf-8"))["run_id"], "run42abc"
+            )
+        finally:
+            default.unlink(missing_ok=True)
+
+
+class TestBlindReviewRunIdRejection(unittest.TestCase):
+    """Scoring must refuse metrics computed from a different run."""
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="eval_blind_runid_"))
+        self.run_results = self.temp_dir / "live_run.json"
+        self.scenarios_path = REPO_ROOT / "eval" / "scenarios.json"
+        run_data = {
+            "run_id": "live001",
+            "mode": "dry-run",
+            "results": [
+                {
+                    "scenario_id": "casual_1on1_001",
+                    "config_name": "proteus",
+                    "draft": "Hey Sam,\n\nFriday deploy is on track.\n\nBest,\nAlex",
+                    "audience_type": "1on1_private",
+                    "confidence_level": "high",
+                    "resolution_meta": {},
+                    "latency_ms": 10,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ],
+        }
+        self.run_results.write_text(json.dumps(run_data), encoding="utf-8")
+        self.key_path, _, _ = export_blind_review(
+            self.run_results, self.scenarios_path, self.temp_dir, seed=42
+        )
+        key_map = json.loads(self.key_path.read_text(encoding="utf-8"))["mapping"]
+        rev = {v: k for k, v in key_map["casual_1on1_001"].items()}
+        self.completed = self.temp_dir / "completed_review.json"
+        self.completed.write_text(
+            json.dumps(
+                {
+                    "run_id": "live001",
+                    "reviews": [
+                        {
+                            "scenario_id": "casual_1on1_001",
+                            "preferred_draft": rev["proteus"],
+                            "voice_consistency": 4,
+                            "recipient_appropriateness": 4,
+                            "audience_formality": 4,
+                            "contextual_relevance": 4,
+                            "factual_correctness": 4,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _metrics(self, name: str, run_id: str | None) -> Path:
+        path = self.temp_dir / name
+        payload = {"per_draft": [], "aggregated": {"overall": {}, "by_category": {}}}
+        if run_id is not None:
+            payload["run_id"] = run_id
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_mismatched_run_id_raises_system_exit(self):
+        metrics = self._metrics("metrics_dry.json", "dry999")
+        with self.assertRaises(SystemExit) as ctx:
+            score_review(
+                self.completed,
+                self.key_path,
+                metrics,
+                self.temp_dir / "report.md",
+                self.scenarios_path,
+                run_results_path=self.run_results,
+            )
+        message = str(ctx.exception)
+        self.assertIn("dry999", message)
+        self.assertIn("live001", message)
+
+    def test_matching_run_id_scores_successfully(self):
+        metrics = self._metrics("metrics_live001.json", "live001")
+        report = self.temp_dir / "report.md"
+        score_review(
+            self.completed,
+            self.key_path,
+            metrics,
+            report,
+            self.scenarios_path,
+            run_results_path=self.run_results,
+        )
+        self.assertIn("Proteus 3-Baseline Benchmark Report", report.read_text(encoding="utf-8"))
+
+
+class TestHeldoutCcScenarios(unittest.TestCase):
+    """The held-out CC set must be fresh and runnable via --scenarios."""
+
+    def setUp(self):
+        self.heldout_path = REPO_ROOT / "eval" / "heldout_cc_scenarios.json"
+        self.heldout = json.loads(self.heldout_path.read_text(encoding="utf-8"))["scenarios"]
+        self.original = json.loads(
+            (REPO_ROOT / "eval" / "scenarios.json").read_text(encoding="utf-8")
+        )["scenarios"]
+
+    def test_heldout_has_eight_fresh_scenarios(self):
+        self.assertEqual(len(self.heldout), 8)
+        original_ids = {s["id"] for s in self.original}
+        original_prompts = {s["task_prompt"] for s in self.original}
+        for s in self.heldout:
+            self.assertNotIn(s["id"], original_ids)
+            self.assertNotIn(s["task_prompt"], original_prompts)
+            self.assertEqual(s["category"], "familiar_plus_cc_escalation")
+            self.assertEqual(s["expected_audience"], "group_cc")
+            self.assertEqual(s["expected_confidence"], "low")
+
+    def test_heldout_uses_seed_corpus_contacts_only(self):
+        corpus = json.loads(
+            (REPO_ROOT / "eval" / "seed_corpus.json").read_text(encoding="utf-8")
+        )
+        contacts = {c["recipient_email"] for c in corpus["contacts"]}
+        for s in self.heldout:
+            self.assertIn(s["to"][0], contacts)
+            self.assertIn(s["cc"][0], contacts)
+
+    def test_heldout_stays_clear_of_real_addresses(self):
+        blob = json.dumps(self.heldout).lower()
+        for pattern in ("kamisama7892", "punya.h", "pacewisdom", "chiragprasad"):
+            self.assertNotIn(pattern, blob)
+
+    def test_runner_runs_heldout_scenarios(self):
+        with tempfile.TemporaryDirectory(prefix="heldout_dry_") as tmp:
+            runner = BaselineRunner(
+                seed_corpus_path=REPO_ROOT / "eval" / "seed_corpus.json",
+                scenarios_path=self.heldout_path,
+                mode="dry-run",
+                output_path=Path(tmp) / "heldout.json",
+            )
+            results = runner.run()
+            self.assertEqual(len(results), 24)
+            proteus = [r for r in results if r.config_name == "proteus"]
+            self.assertEqual(len(proteus), 8)
+            for r in proteus:
+                self.assertEqual(r.audience_type, "group_cc")
+                self.assertEqual(r.confidence_level, "low")
+
+
 if __name__ == "__main__":
     unittest.main()

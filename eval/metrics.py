@@ -488,6 +488,12 @@ def print_report(agg: dict[str, Any]) -> None:
                 )
 
 
+def read_run_id(run_results_path: Path) -> str:
+    """Read the ``run_id`` a run file was produced under."""
+    run_data = json.loads(Path(run_results_path).read_text(encoding="utf-8"))
+    return str(run_data.get("run_id") or "unknown")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compute automated metrics for benchmark run")
     parser.add_argument("--run", type=Path, required=True, help="Run results JSON path")
@@ -495,7 +501,11 @@ def main() -> None:
     parser.add_argument("--seed-corpus", type=Path, help="Seed corpus JSON path")
     parser.add_argument("--human-edited", type=Path, help="Human-edited drafts / completed_review.json path")
     parser.add_argument("--blind-key", type=Path, help="Blind key JSON path (if passing completed_review.json)")
-    parser.add_argument("--output", type=Path, help="Output metrics JSON path")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output metrics JSON path (default: eval/results/metrics_<run_id>.json)",
+    )
     args = parser.parse_args()
 
     metrics = compute_metrics(
@@ -508,28 +518,35 @@ def main() -> None:
     agg = aggregate_metrics(metrics)
     print_report(agg)
 
-    if args.output:
-        output_data = {
-            "per_draft": [
-                {
-                    "scenario_id": m.scenario_id,
-                    "category": m.category,
-                    "config_name": m.config_name,
-                    "audience_accuracy": m.audience_accuracy,
-                    "confidence_accuracy": m.confidence_accuracy,
-                    "leakage_violations": m.leakage_violations,
-                    "factual_coverage": m.factual_coverage,
-                    "voice_adherence": m.voice_adherence,
-                    "edit_distance": m.edit_distance,
-                    "details": m.details,
-                }
-                for m in metrics
-            ],
-            "aggregated": agg,
-        }
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(output_data, indent=2), encoding="utf-8")
-        print(f"\nMetrics saved to {args.output}")
+    # The metrics file is bound to the run it was computed from. Writing it
+    # next to the run under a run_id-stamped name makes it impossible to merge
+    # metrics from a different (or dry-run) evaluation by accident.
+    run_id = read_run_id(args.run)
+    output_path = args.output or Path("eval/results") / f"metrics_{run_id}.json"
+
+    output_data = {
+        "run_id": run_id,
+        "source_run": str(args.run),
+        "per_draft": [
+            {
+                "scenario_id": m.scenario_id,
+                "category": m.category,
+                "config_name": m.config_name,
+                "audience_accuracy": m.audience_accuracy,
+                "confidence_accuracy": m.confidence_accuracy,
+                "leakage_violations": m.leakage_violations,
+                "factual_coverage": m.factual_coverage,
+                "voice_adherence": m.voice_adherence,
+                "edit_distance": m.edit_distance,
+                "details": m.details,
+            }
+            for m in metrics
+        ],
+        "aggregated": agg,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(output_data, indent=2), encoding="utf-8")
+    print(f"\nMetrics saved to {output_path}")
 
 
 if __name__ == "__main__":

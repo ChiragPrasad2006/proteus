@@ -12,11 +12,23 @@ VALID_AUDIENCES = ("1on1_private", "group_cc", "broadcast_bcc")
 
 @dataclass(frozen=True)
 class ConfidenceThresholds:
-    """Configurable thresholds for confidence-aware personalization."""
+    """Configurable thresholds for confidence-aware personalization.
 
-    min_usable_similarity: float = 0.35
+    Calibrated against real ``all-MiniLM-L12-v2`` cosine similarities produced
+    by this repo's retrieval pipeline. Observed same-recipient / same-topic
+    matches land in the ``~0.40-0.65`` band (top match ``~0.60-0.91``), while
+    unrelated or cold-start material falls well below ``0.35``. The thresholds
+    below sit inside that observed band rather than assuming the ``0.80+``
+    scores typical of generic sentence embeddings.
+    """
+
+    #: An example below this cosine similarity is not usable evidence.
+    min_usable_similarity: float = 0.40
+    #: How many usable examples are needed before "high" is allowed.
     high_min_examples: int = 3
-    high_min_similarity: float = 0.55
+    #: Average usable similarity required for "high" confidence.
+    high_min_similarity: float = 0.45
+    #: Evidence older than this is downgraded to at most "medium".
     recent_window_days: float = 90.0
 
 

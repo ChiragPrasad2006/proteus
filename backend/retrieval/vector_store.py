@@ -55,11 +55,25 @@ class LanceDBVectorStore:
             self._db = lancedb.connect(str(self.settings.lancedb_dir))
         return self._db
 
+    @staticmethod
+    def _table_names(db) -> list[str]:
+        """List table names across LanceDB versions.
+
+        ``table_names()`` is deprecated in favour of ``list_tables()``, which
+        returns a listing object rather than a plain list.
+        """
+        listing = db.list_tables()
+        names: list[str] = []
+        for entry in listing:
+            name = getattr(entry, "name", entry)
+            names.append(str(name))
+        return names
+
     def _get_or_create_table(self, force_recreate: bool = False):
         if self._table is None or force_recreate:
             db = self._connect()
             table_name = self.settings.lancedb_table_name
-            if table_name in db.table_names():
+            if table_name in self._table_names(db):
                 if force_recreate:
                     try:
                         db.drop_table(table_name)

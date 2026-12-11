@@ -3,10 +3,16 @@
 Blind Human Review Generator & Aggregator for 3-Baseline Benchmark.
 
 Supports both flag-style CLI (--export / --score) and subcommands (export / score):
-    python -m eval.blind_review --export eval/results/dry_run.json
+    python -m eval.blind_review --export eval/results/live_run.json
     python -m eval.blind_review --score eval/results/completed_review.json
-    python -m eval.blind_review export --run eval/results/dry_run.json --output-dir eval/results
+    python -m eval.blind_review export --run eval/results/live_run.json --output-dir eval/results
     python -m eval.blind_review score --review completed_review.json --key eval/results/blind_key.json
+
+Scoring refuses to merge metrics computed from a different run: the metrics
+file must carry the same ``run_id`` as the blind key. Regenerate the metrics for
+a run with:
+    python -m eval.metrics --run eval/results/live_run.json \
+        --output eval/results/metrics_<run_id>.json
 """
 
 from __future__ import annotations
@@ -480,6 +486,55 @@ def _load_original_drafts(
     return drafts
 
 
+def _resolve_metrics_path(key_path: Path, run_id: str) -> Path | None:
+    """Pick the metrics file that belongs to ``run_id``.
+
+    ``metrics_<run_id>.json`` is preferred; the generic ``metrics.json`` is only
+    used as a fallback for runs produced before metrics files were run-stamped.
+    """
+    candidates = [
+        key_path.parent / f"metrics_{run_id}.json",
+        key_path.parent / "metrics.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _assert_metrics_run_id(metrics_path: Path, expected_run_id: str) -> None:
+    """Fail loudly when metrics and blind key come from different runs.
+
+    Merging a dry-run's metrics into a live report silently produces a report
+    that describes a run nobody reviewed, so this refuses rather than guesses.
+    """
+    try:
+        metrics_data = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(
+            f"Cannot read metrics file {metrics_path}: {exc}\n"
+            "Regenerate it with: python -m eval.metrics --run <run.json> "
+            f"--output {metrics_path.parent / f'metrics_{expected_run_id}.json'}"
+        ) from exc
+
+    actual_run_id = str(metrics_data.get("run_id") or "")
+    if actual_run_id == expected_run_id:
+        return
+
+    actual_desc = actual_run_id or "<missing>"
+    raise SystemExit(
+        "Refusing to score: metrics run_id mismatch.\n"
+        f"  blind key run_id : {expected_run_id}\n"
+        f"  metrics run_id  : {actual_desc}\n"
+        f"  metrics file    : {metrics_path}\n"
+        "Metrics from a different run (for example a dry run) cannot be merged "
+        "into this live report.\n"
+        "Regenerate the metrics for this run with:\n"
+        f"  python -m eval.metrics --run {metrics_path.parent / 'live_run.json'} "
+        f"--output {metrics_path.parent / f'metrics_{expected_run_id}.json'}"
+    )
+
+
 def score_review(
     completed_review_path: Path,
     blind_key_path: Path,
@@ -490,12 +545,15 @@ def score_review(
 ) -> Path:
     """Aggregate completed human reviews with blind key + automated metrics -> report.md."""
     completed = json.loads(completed_review_path.read_text(encoding="utf-8"))
-    blind_key = json.loads(blind_key_path.read_text(encoding="utf-8"))["mapping"]
+    key_data = json.loads(blind_key_path.read_text(encoding="utf-8"))
+    blind_key = key_data["mapping"]
+    key_run_id = str(key_data.get("run_id") or completed.get("run_id") or "unknown")
     scenarios_data = json.loads(scenarios_path.read_text(encoding="utf-8"))
     scenarios = {s["id"]: s for s in scenarios_data["scenarios"]}
 
     metrics_data: dict[str, Any] = {}
     if metrics_path and metrics_path.exists():
+        _assert_metrics_run_id(metrics_path, key_run_id)
         metrics_data = json.loads(metrics_path.read_text(encoding="utf-8"))
 
     original_drafts = _load_original_drafts(blind_key_path, run_results_path)
@@ -739,9 +797,9 @@ def main() -> None:
             key_path = candidate if candidate.exists() else Path("eval/results/blind_key.json")
         metrics_path = args.metrics
         if not metrics_path:
-            candidate_m = key_path.parent / "metrics.json"
-            if candidate_m.exists():
-                metrics_path = candidate_m
+            key_data = json.loads(key_path.read_text(encoding="utf-8"))
+            run_id = str(key_data.get("run_id") or "unknown")
+            metrics_path = _resolve_metrics_path(key_path, run_id)
         score_review(args.score, key_path, metrics_path, args.output, args.scenarios, args.run)
     else:
         parser.error("Provide --export PATH, --score PATH, or a subcommand (export / score).")

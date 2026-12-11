@@ -65,6 +65,9 @@ cover/
 # Evaluation results
 eval/results/
 
+# Graphify knowledge-graph artifacts (generated)
+graphify-out/
+
 # Translations
 *.mo
 *.pot

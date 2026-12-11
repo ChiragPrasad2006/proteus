@@ -163,6 +163,67 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             parts.append("Recipient-Specific Learned Rules: " + "; ".join(profile.learned_rules_json))
         return "\n".join(parts)
 
+    def _resolve_author_display_name(
+        self, profile: UserStyleProfile, author_display_name: str | None = None
+    ) -> str:
+        """Resolve the author's display name.
+
+        Prefers the account display name supplied by the caller, then falls back
+        to the persona's exact sign-off, which is where the profile records who
+        the user writes as ("Best,\\nAlex" -> "Alex").
+        """
+        explicit = (author_display_name or "").strip()
+        if explicit:
+            return explicit
+        signoff = str(profile.deterministic_stylometry.exact_signoff or "").strip()
+        if not signoff:
+            return ""
+        return signoff.splitlines()[-1].strip()
+
+    def _format_role_assignment(
+        self,
+        to_recipients: list[str],
+        cc_recipients: list[str],
+        bcc_recipients: list[str],
+        recipient_first_name: str = "",
+        author_display_name: str | None = None,
+    ) -> str:
+        """Build an unambiguous AUTHOR / RECIPIENT / CC-BCC role block.
+
+        The author is the person writing the email; the recipient is the person
+        being addressed. Mixing these two up produces greetings that address the
+        sender themselves, so they are labelled explicitly and separately.
+        """
+        author = (author_display_name or "").strip() or "the sender"
+        primary_to = to_recipients[0] if to_recipients else ""
+        recipient_label = (
+            f"{recipient_first_name} ({primary_to})" if recipient_first_name else primary_to
+        )
+
+        lines = ["=== ROLES (do not confuse these) ==="]
+        lines.append(
+            f"AUTHOR / SENDER (YOU): {author}\n"
+            "  You write the email AS this person and sign off as this name. "
+            "NEVER address the email to this name."
+        )
+        lines.append(
+            f"PRIMARY RECIPIENT (ADDRESS THIS PERSON): {recipient_label or '(none specified)'}\n"
+            "  Greet and address this person. Never greet yourself."
+        )
+
+        participants: list[str] = []
+        for cc in cc_recipients:
+            participants.append(f"  - Cc: {cc}")
+        for bcc in bcc_recipients:
+            participants.append(f"  - Bcc: {bcc}")
+        if participants:
+            lines.append("CC / BCC PARTICIPANTS (also read this email):")
+            lines.extend(participants)
+        else:
+            lines.append("CC / BCC PARTICIPANTS: None")
+
+        return "\n".join(lines)
+
     def _format_audience_topology(
         self,
         to_recipients: list[str],
@@ -200,7 +261,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         if bcc_recipients:
             parts.append(f"\nHidden Recipients (Bcc): {len(bcc_recipients)} recipient(s) - addresses hidden from To/Cc")
             parts.append(
-                "INSTRUCTION: BCC recipients are hidden from To/CC—do not address or mention them in the email body."
+                "INSTRUCTION: BCC recipients are hidden from To/CC\u2014do not address or mention them in the email body."
             )
         else:
             parts.append("\nHidden Recipients (Bcc): None")
@@ -244,11 +305,14 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         if signoff:
             lines.append(f"Sign-off to use: {signoff}")
         lines.append(f"Target sentence length: {context.get('target_sentence_length', 16)} words")
-        sections = (
+        sections = [
             ("Policy directives (apply in order):", context.get("policy_directives") or []),
             ("Active rules (highest priority first):", context.get("applied_rules") or []),
-            ("Suppressed rules (DO NOT use):", context.get("suppressed_rules") or []),
-        )
+        ]
+        # A calm fallback deliberately omits the suppressed-rule listing: naming
+        # the banned phrasings back to the model invites it to echo them.
+        if not context.get("suppress_rule_listing"):
+            sections.append(("Suppressed rules (DO NOT use):", context.get("suppressed_rules") or []))
         for title, entries in sections:
             if entries:
                 lines.append(title)
@@ -270,6 +334,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         recipient_profiles: dict[str, RecipientProfile] | None = None,
         first_name: str = "",
         context: dict[str, Any] | None = None,
+        author_display_name: str | None = None,
     ) -> str:
         """Build the complete system prompt with style profile, audience topology, and reference examples."""
         style_text = self._format_style_profile(profile)
@@ -298,8 +363,16 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
                 greeting_instruction = f"\nPRIMARY GREETING TO USE: {top_greeting}"
 
         resolution_text = self._format_resolution_context(context)
+        role_text = self._format_role_assignment(
+            to_recipients,
+            cc_recipients,
+            bcc_recipients,
+            recipient_first_name=first_name,
+            author_display_name=self._resolve_author_display_name(profile, author_display_name),
+        )
         prefix = (
             f"{self.SYSTEM_PROMPT_TEMPLATE}\n\n"
+            f"{role_text}\n\n"
             f"=== USER STYLE PROFILE ===\n{style_text}\n\n"
             f"{audience_topology}\n\n"
         )
@@ -387,7 +460,59 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             rewritten.append(raw_line)
         return "\n".join(rewritten)
 
-    def _post_process_draft(self, draft: str, profile: UserStyleProfile, signoff: str | None = None) -> str:
+    #: Matches a leading salutation that addresses someone by name.
+    _SALUTATION_RE = re.compile(
+        r"^\s*(?:(?:hi|hello|hey|dear)\s+)?(?P<name>[A-Za-z][A-Za-z'’-]*)"
+        r"\s*(?P<sep>[:,.\-—]\s*|,\s*)?(?P<rest>.*)$",
+        re.IGNORECASE,
+    )
+
+    def _repair_sender_salutation(
+        self,
+        draft: str,
+        greeting: str | None,
+        sender_first_name: str,
+        recipient_first_name: str,
+    ) -> str:
+        """Replace a greeting that addresses the sender with the resolved greeting.
+
+        The model sometimes greets the author ("Hi Alex, ...") instead of the
+        recipient. When the sender and recipient have different first names, the
+        opening line is rewritten to the resolved recipient greeting.
+        """
+        if not greeting or not sender_first_name or not recipient_first_name:
+            return draft
+        if sender_first_name.strip().lower() == recipient_first_name.strip().lower():
+            return draft
+
+        lines = draft.splitlines()
+        first_index = next((i for i, line in enumerate(lines) if line.strip()), None)
+        if first_index is None:
+            return draft
+
+        match = self._SALUTATION_RE.match(lines[first_index])
+        if not match:
+            return draft
+        addressed = match.group("name").strip().lower()
+        if addressed != sender_first_name.strip().lower():
+            return draft
+
+        remainder = match.group("rest").strip()
+        replacement = greeting.strip()
+        if remainder:
+            replacement = f"{replacement}\n\n{remainder}"
+        lines[first_index] = replacement
+        return "\n".join(lines)
+
+    def _post_process_draft(
+        self,
+        draft: str,
+        profile: UserStyleProfile,
+        signoff: str | None = None,
+        greeting: str | None = None,
+        sender_first_name: str = "",
+        recipient_first_name: str = "",
+    ) -> str:
         """Clean up the draft: strip placeholders, markdown, leading Subject:, report headings, and deduplicate sign-off."""
         # Remove special tokens
         draft = re.sub(r"<\|im_end\|>", "", draft)
@@ -422,6 +547,12 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
 
         # Report/ticket headings must not survive as headings in a human email.
         draft = self._strip_report_headings(draft)
+
+        # A greeting that addresses the sender instead of the recipient is a
+        # deterministic, cheap fix — no model call required.
+        draft = self._repair_sender_salutation(
+            draft, greeting, sender_first_name, recipient_first_name
+        )
 
         # Deduplicate sign-off. A deterministic context sign-off outranks the
         # corpus-derived one so group/broadcast mail never gets a 1:1 sign-off.
@@ -486,6 +617,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         bcc_recipients: list[str] | None = None,
         recipient_profiles: dict[str, RecipientProfile] | None = None,
         context: dict[str, Any] | None = None,
+        author_display_name: str | None = None,
     ) -> str:
         """Generate a personalized email draft with audience topology."""
         to_recipients = [recipient_email] if recipient_email else []
@@ -525,6 +657,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         system_prompt = self._build_system_prompt(
             profile, examples, to_recipients, cc_recipients, bcc_recipients,
             recipient_profiles, first_name, context=context,
+            author_display_name=author_display_name,
         )
         user_prompt = self._build_user_prompt(intent_bullets, incoming_context)
 
@@ -533,6 +666,8 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             model_name = self.settings.model_name
 
         resolved_signoff = str((context or {}).get("signoff") or "") or None
+        resolved_greeting = str((context or {}).get("greeting") or "") or None
+        sender_first_name = self._resolve_author_first_name(profile)
         for candidate_model in self.settings.ollama_models:
             try:
                 return self._generate_with_ollama(
@@ -542,6 +677,9 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
                     profile=profile,
                     think=False,  # Fast drafting mode
                     signoff=resolved_signoff,
+                    greeting=resolved_greeting,
+                    sender_first_name=sender_first_name,
+                    recipient_first_name=first_name,
                 )
             except DrafterUnavailable:
                 continue
@@ -554,11 +692,29 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
                     user_prompt=user_prompt,
                     profile=profile,
                     signoff=resolved_signoff,
+                    greeting=resolved_greeting,
+                    sender_first_name=sender_first_name,
+                    recipient_first_name=first_name,
                 )
             except DrafterUnavailable:
                 pass
 
         raise DrafterUnavailable("No local inference runtime available for draft generation")
+
+    @staticmethod
+    def _resolve_author_first_name(profile: UserStyleProfile) -> str:
+        """Derive the author's first name from the persona's exact sign-off.
+
+        The sign-off is the one place the author identity is recorded in the
+        profile ("Best,\\nAlex" -> "Alex"), so it is the reliable source when no
+        account display name is available.
+        """
+        signoff = str(profile.deterministic_stylometry.exact_signoff or "").strip()
+        if not signoff:
+            return ""
+        last_line = signoff.splitlines()[-1].strip()
+        token = last_line.split()[0] if last_line else ""
+        return token if token.isalpha() else ""
 
     def revise_email_draft(
         self,
@@ -641,6 +797,9 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         profile: UserStyleProfile,
         think: bool = False,
         signoff: str | None = None,
+        greeting: str | None = None,
+        sender_first_name: str = "",
+        recipient_first_name: str = "",
     ) -> str:
         """Generate draft using local Ollama with think parameter."""
         endpoint = f"{self.settings.ollama_url.rstrip('/')}/api/chat"
@@ -692,7 +851,14 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             raise DrafterUnavailable("Ollama returned empty response")
 
         draft = self._repair_json(content)
-        return self._post_process_draft(draft, profile, signoff=signoff)
+        return self._post_process_draft(
+            draft,
+            profile,
+            signoff=signoff,
+            greeting=greeting,
+            sender_first_name=sender_first_name,
+            recipient_first_name=recipient_first_name,
+        )
 
     def _generate_with_transformers(
         self,
@@ -700,6 +866,9 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         user_prompt: str,
         profile: UserStyleProfile,
         signoff: str | None = None,
+        greeting: str | None = None,
+        sender_first_name: str = "",
+        recipient_first_name: str = "",
     ) -> str:
         """Generate draft using local Transformers model."""
         try:
@@ -757,4 +926,11 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         content = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
 
         draft = self._repair_json(content)
-        return self._post_process_draft(draft, profile, signoff=signoff)
+        return self._post_process_draft(
+            draft,
+            profile,
+            signoff=signoff,
+            greeting=greeting,
+            sender_first_name=sender_first_name,
+            recipient_first_name=recipient_first_name,
+        )

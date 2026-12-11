@@ -26,6 +26,15 @@ _CASUAL_RULE_RE = re.compile(
     r"laid[- ]back|first[- ]name only|use their name|short greeting)\b",
     re.IGNORECASE,
 )
+# Rules that license private, 1:1-only shorthand. Such a phrase is intelligible
+# only to the original recipient, so it must never travel to a shared audience.
+# This matches the *category* of rule (private shorthand / internal reference),
+# not any particular phrase, so it generalises to unseen recipients.
+_PRIVATE_SHORTHAND_RULE_RE = re.compile(
+    r"\b(shorthand|inside joke|internal reference|private reference|"
+    r"our usual|the usual \w+ deploy|nickname|internal nickname)\b",
+    re.IGNORECASE,
+)
 _FORMAL_COMMAND_RE = re.compile(
     r"/formal\b|\bformal\s+(?:tone|register|style)\b|"
     r"\b(?:be|keep|make|use|write|sound)\s+(?:it\s+)?(?:very\s+)?formal\b",
@@ -102,6 +111,11 @@ def _recipient_first_name(profile: dict[str, Any], email: str) -> str:
 
 def _is_casual_rule(rule: str) -> bool:
     return bool(_CASUAL_RULE_RE.search(rule or ""))
+
+
+def _is_private_shorthand_rule(rule: str) -> bool:
+    """True when a rule licenses shorthand that only makes sense in a 1:1 thread."""
+    return bool(_PRIVATE_SHORTHAND_RULE_RE.search(rule or ""))
 
 
 def _example_audience(example: dict[str, Any]) -> str:
@@ -216,6 +230,17 @@ def resolve_draft_context(
     except (TypeError, ValueError):
         base_length = 16.0
 
+    # --- Confidence assessment (Layer 4C) ----------------------------------
+    # Assessed before the audience policy so the low-confidence shared-audience
+    # fallback can choose a calm, minimal set of directives instead of stacking
+    # rigid prohibitions on top of an already thin evidence base.
+    confidence = assess_personalization_confidence(
+        retrieved_emails=retrieved_emails,
+        audience_type=audience,
+        account_id=account_id,
+    )
+    conf_level = confidence["level"]
+
     # --- Tier 2: audience & communication policy ---------------------------
     if audience == AUDIENCE_1ON1:
         greeting = str(raw_recipient.get("preferred_greeting") or "").strip()
@@ -249,15 +274,27 @@ def resolve_draft_context(
         greeting = f"Hi {first_name}," if first_name else "Hi everyone,"
         signoff = global_signoff or "Best regards"
         target_length = max(14.0, min(20.0, base_length))
-        audience_directives = [
-            "AUDIENCE POLICY (group_cc): Write for a shared, multi-stakeholder audience, "
-            "not a private 1:1 exchange.",
-            "Use an inclusive professional greeting such as 'Hi <FirstName>,' or 'Hi everyone,'. "
-            "Never use 'Hey' or 'Yo'.",
-            "Keep context self-contained for every Cc'd participant: state background explicitly "
-            "and avoid private shorthand or inside jokes.",
-            "Do not apply recipient-specific casual 1:1 greetings or rules.",
-        ]
+        if conf_level == "low":
+            # Low-evidence shared mail: a calm, inclusive brief beats a stack of
+            # prohibitions. One concise greeting rule, one self-containment rule,
+            # and the global style card carry the prose.
+            audience_directives = [
+                "AUDIENCE POLICY (group_cc): Write for a shared, multi-stakeholder audience, "
+                "not a private 1:1 exchange.",
+                "Greet the primary recipient with a concise professional greeting such as "
+                "'Hi <FirstName>,' and keep the tone inclusive for everyone on the thread.",
+                "Keep context self-contained for every Cc'd participant: state background explicitly.",
+            ]
+        else:
+            audience_directives = [
+                "AUDIENCE POLICY (group_cc): Write for a shared, multi-stakeholder audience, "
+                "not a private 1:1 exchange.",
+                "Use an inclusive professional greeting such as 'Hi <FirstName>,' or 'Hi everyone,'. "
+                "Never use 'Hey' or 'Yo'.",
+                "Keep context self-contained for every Cc'd participant: state background explicitly "
+                "and avoid private shorthand or inside jokes.",
+                "Do not apply recipient-specific casual 1:1 greetings or rules.",
+            ]
     else:  # AUDIENCE_BROADCAST
         greeting = "Hello everyone,"
         signoff = global_signoff or "Best regards"
@@ -285,20 +322,21 @@ def resolve_draft_context(
     policy_directives.extend(audience_directives)
     applied_rules.extend(audience_directives)
 
-    # --- Confidence assessment (Layer 4C) ----------------------------------
-    confidence = assess_personalization_confidence(
-        retrieved_emails=retrieved_emails,
-        audience_type=audience,
-        account_id=account_id,
-    )
-    conf_level = confidence["level"]
-
     if conf_level == "low" and audience == AUDIENCE_1ON1:
         # Fall back to clean professional baseline greeting/sign-off
         greeting = f"Hi {first_name}," if first_name else "Hello,"
         signoff = global_signoff or "Best regards"
 
     # --- Tier 3: recipient rules, filtered against Tier 1/2 & confidence ---
+    #
+    # Low-confidence group/broadcast mail uses a SILENT suppression path: the
+    # casual 1:1 rules are recorded in ``suppressed_rules`` (and the
+    # explainability payload) but are never restated to the model as a list of
+    # prohibitions. Stacking rigid negative rules on top of an already thin
+    # evidence base pushes the model into over-corrected, stilted prose; a calm
+    # global style card plus one inclusive-context hint produces better mail.
+    silent_suppression = conf_level == "low" and audience in (AUDIENCE_GROUP, AUDIENCE_BROADCAST)
+
     for rule in recipient_rules:
         if audience == AUDIENCE_BROADCAST:
             suppressed_rules.append(rule)
@@ -306,16 +344,20 @@ def resolve_draft_context(
                 "rule": rule,
                 "reason": "Suppressed because Broadcast BCC hides recipients and uses a formal, impersonal tone.",
             })
-            policy_directives.append(f"Suppressed recipient rule (broadcast policy): {rule}")
-        elif audience == AUDIENCE_GROUP and _is_casual_rule(rule):
+            if not silent_suppression:
+                policy_directives.append(f"Suppressed recipient rule (broadcast policy): {rule}")
+        elif audience == AUDIENCE_GROUP and (_is_casual_rule(rule) or _is_private_shorthand_rule(rule)):
             suppressed_rules.append(rule)
-            reason = (
-                "Casual 1:1 rule suppressed because Cc recipients are present."
+            where = (
+                "because Cc recipients are present."
                 if normalized_cc
-                else "Casual 1:1 rule suppressed because multiple recipients are on this Group CC email."
+                else "because multiple recipients are on this Group CC email."
             )
+            kind = "Casual 1:1 rule" if _is_casual_rule(rule) else "Private 1:1 shorthand"
+            reason = f"{kind} suppressed {where}"
             suppressed_rules_detail.append({"rule": rule, "reason": reason})
-            policy_directives.append(f"Suppressed casual 1:1 recipient rule (group policy): {rule}")
+            if not silent_suppression:
+                policy_directives.append(f"Suppressed {kind.lower()} recipient rule (group policy): {rule}")
         elif tier1_register == "formal" and _is_casual_rule(rule):
             suppressed_rules.append(rule)
             suppressed_rules_detail.append({
@@ -329,7 +371,8 @@ def resolve_draft_context(
                 "rule": rule,
                 "reason": "Casual rule suppressed due to low historical evidence for this recipient/audience.",
             })
-            policy_directives.append(f"Suppressed casual recipient rule (low_confidence_fallback): {rule}")
+            if not silent_suppression:
+                policy_directives.append(f"Suppressed casual recipient rule (low_confidence_fallback): {rule}")
         else:
             recipient_rules_used.append(rule)
             applied_rules.append(f"Recipient rule for {primary or 'primary recipient'}: {rule}")
@@ -345,7 +388,8 @@ def resolve_draft_context(
             else:
                 reason = "Casual global rule suppressed because Group CC emails stay professional."
             suppressed_rules_detail.append({"rule": rule, "reason": reason})
-            policy_directives.append(f"Suppressed conflicting global rule: {rule}")
+            if not silent_suppression:
+                policy_directives.append(f"Suppressed conflicting global rule: {rule}")
         else:
             global_rules_used.append(rule)
             applied_rules.append(f"Global rule: {rule}")
@@ -367,13 +411,24 @@ def resolve_draft_context(
         audience in (AUDIENCE_GROUP, AUDIENCE_BROADCAST) and not matched_examples
     )
     if conf_level == "low":
-        policy_directives.append(
-            "Evidence for this recipient/audience is low — write in a clear, polite professional baseline matching the user's global style rather than assuming casual rapport."
-        )
-        applied_rules.append(
-            "Cold-start professional baseline: concise, inclusive, factual prose "
-            "with no casual 1:1 shorthand."
-        )
+        if silent_suppression:
+            # Calm, inclusive framing instead of a prohibition list.
+            policy_directives.append(
+                "Evidence for this recipient/audience is low — write a clear, inclusive, "
+                "professional baseline using the user's global style, with enough context "
+                "that every participant on the thread can follow it."
+            )
+            applied_rules.append(
+                "Global style card professional baseline: concise, inclusive, factual prose."
+            )
+        else:
+            policy_directives.append(
+                "Evidence for this recipient/audience is low — write in a clear, polite professional baseline matching the user's global style rather than assuming casual rapport."
+            )
+            applied_rules.append(
+                "Cold-start professional baseline: concise, inclusive, factual prose "
+                "with no casual 1:1 shorthand."
+            )
         examples: list[dict[str, Any]] = []
     elif conf_level == "medium":
         policy_directives.append(
@@ -495,6 +550,10 @@ def resolve_draft_context(
         "cold_start_fallback": cold_start_fallback,
         "confidence": confidence,
         "policy_directives": policy_directives,
+        # When true the prompt must not enumerate the suppressed rule texts: the
+        # calm fallback guides prose with the style card instead of a list of
+        # prohibitions. The rules stay recorded for explainability.
+        "suppress_rule_listing": silent_suppression,
         "resolution_meta": {
             "account_id": str(account_id),
             "primary_recipient": primary,

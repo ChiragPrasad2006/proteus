@@ -404,6 +404,37 @@ class BaselineRunner:
         vector_store._get_or_create_table().add(data)
         return temp_dir, settings, store, embedder, vector_store
 
+    def _role_assignment(
+        self,
+        scenario: Scenario,
+        drafter: QwenDrafter,
+    ) -> str:
+        """Build the shared AUTHOR / RECIPIENT role block used by all 3 arms.
+
+        Every arm receives identical role information so the benchmark stays
+        fair: the difference between arms is personalization depth, not who the
+        model thinks it is writing to.
+        """
+        persona = self.seed_corpus["persona"]
+        first_name = self._recipient_first_name(scenario.to)
+        return drafter._format_role_assignment(
+            to_recipients=scenario.to,
+            cc_recipients=scenario.cc,
+            bcc_recipients=scenario.bcc,
+            recipient_first_name=first_name,
+            author_display_name=str(persona.get("name") or "").strip(),
+        )
+
+    @staticmethod
+    def _recipient_first_name(to_recipients: list[str]) -> str:
+        """Derive the primary recipient's first name from the address."""
+        if not to_recipients:
+            return ""
+        local = to_recipients[0].split("@")[0]
+        for sep in (".", "_", "-", "+"):
+            local = local.split(sep)[0]
+        return local.capitalize() if local.isalpha() and 2 <= len(local) <= 20 else ""
+
     def _run_baseline_a(
         self,
         scenario: Scenario,
@@ -416,7 +447,8 @@ class BaselineRunner:
 
         system_prompt = (
             "You are an email writer. Write a concise, professional email.\n"
-            "Write plain-text only. No markdown. No report headings."
+            "Write plain-text only. No markdown. No report headings.\n\n"
+            f"{self._role_assignment(scenario, drafter)}"
         )
         user_prompt = drafter._build_user_prompt(scenario.task_prompt, scenario.incoming_context)
 
@@ -472,10 +504,7 @@ class BaselineRunner:
         style_text = "\n".join(style_parts)
 
         top_greeting = stylometry.get("top_greetings", [{}])[0].get("pattern", "Hi {first_name},")
-        local = scenario.to[0].split("@")[0] if scenario.to else ""
-        for sep in (".", "_", "-", "+"):
-            local = local.split(sep)[0]
-        first_name = local.capitalize() if local.isalpha() and 2 <= len(local) <= 20 else ""
+        first_name = self._recipient_first_name(scenario.to)
         greeting = (
             top_greeting.replace("{first_name}", first_name)
             if first_name
@@ -490,6 +519,7 @@ class BaselineRunner:
             f"{style_text}\n\n"
             "Write plain-text human emails ONLY. Never use Markdown formatting.\n"
             "Write flowing, conversational paragraphs.\n\n"
+            f"{self._role_assignment(scenario, drafter)}\n\n"
             f"PRIMARY GREETING TO USE: {greeting}"
         )
         user_prompt = drafter._build_user_prompt(scenario.task_prompt, scenario.incoming_context)
@@ -573,9 +603,12 @@ class BaselineRunner:
             recipient_profiles=recipient_profile_objs,
             first_name=first_name,
             context=context,
+            author_display_name=str(self.seed_corpus["persona"].get("name") or "").strip(),
         )
         user_prompt = drafter._build_user_prompt(scenario.task_prompt, scenario.incoming_context)
         resolved_signoff = str(context.get("signoff") or "") or None
+        resolved_greeting = str(context.get("greeting") or "") or None
+        sender_first_name = drafter._resolve_author_first_name(profile)
 
         if self.mode == "dry-run" and mock_llm:
             raw_draft = mock_llm.generate(system_prompt, user_prompt)
@@ -586,6 +619,9 @@ class BaselineRunner:
             drafter._repair_json(raw_draft),
             profile,
             signoff=resolved_signoff,
+            greeting=resolved_greeting,
+            sender_first_name=sender_first_name,
+            recipient_first_name=first_name,
         )
 
         latency = (time.perf_counter() - start) * 1000

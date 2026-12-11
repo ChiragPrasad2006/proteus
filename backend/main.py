@@ -1944,6 +1944,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if email and (rp := store.get_recipient_profile(email)) is not None
                 },
                 context=context,
+                author_display_name=(account.display_name if account else ""),
             )
         except DrafterUnavailable:
             # Offline installs still get a deterministic, clearly-shaped skeleton draft
@@ -2322,6 +2323,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 bcc_recipients=[],
                 recipient_profiles=recipient_profiles_objs,
                 context=resolution_context,
+                author_display_name=(account.display_name if account else ""),
             )
         except DrafterUnavailable as exc:
             review_reasons.append(f"drafting model unavailable ({exc})")
@@ -2833,6 +2835,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     bcc_recipients=bcc_emails,
                     recipient_profiles=recipient_profiles,
                     context=resolution_context,
+                    author_display_name=(account.display_name if account else ""),
                 )
             except DrafterUnavailable as exc:
                 draft_source = "fallback_template"

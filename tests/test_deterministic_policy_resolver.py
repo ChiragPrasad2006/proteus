@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from backend.config import Settings  # noqa: E402
 from backend.generation.context_resolver import classify_audience, resolve_draft_context  # noqa: E402
+from backend.generation.drafter import QwenDrafter  # noqa: E402
 from backend.main import create_app  # noqa: E402
 from backend.schemas import (  # noqa: E402
     CorpusStatistics,
@@ -472,6 +473,256 @@ class InitialGenerationTests(_APITestBase):
         self.assertEqual(response.json()["audience_type"], "group_cc")
         self.assertEqual(captured["context"]["audience_type"], "group_cc")
         self.assertEqual([ex["audience_mode"] for ex in response.json()["retrieved_examples"]], ["group_cc"])
+
+
+class PromptRoleSeparationTests(unittest.TestCase):
+    """The drafter prompt must name the author and recipient unambiguously."""
+
+    def setUp(self) -> None:
+        self.drafter = QwenDrafter.__new__(QwenDrafter)
+        self.profile = UserStyleProfile(
+            profile_id="role-test",
+            created_at=datetime.now(timezone.utc),
+            deterministic_stylometry=StylometryMetrics(
+                top_greetings=[{"pattern": "Hi {first_name},", "pct": 65.0}],
+                exact_signoff="Best,\nAlex",
+                avg_sentence_length_words=14.2,
+                avg_email_length_words=68.0,
+                avg_paragraph_count=2.8,
+            ),
+            global_style_card=GlobalStyleCard(
+                formality="semi-formal",
+                tone="clear",
+                directness="balanced",
+                vocabulary_level="advanced-technical",
+                sentence_structure="short & punchy",
+                formatting_preferences=[],
+                characteristic_phrases=[],
+                source="heuristic",
+                model="heuristic",
+                sampled_email_count=0,
+            ),
+            corpus_statistics=CorpusStatistics(
+                total_sent_emails=45, clean_emails_retained=45, top_recipients=[]
+            ),
+            global_learned_rules=[],
+        )
+
+    def _prompt(self, **kwargs) -> str:
+        params = {
+            "profile": self.profile,
+            "examples": [],
+            "to_recipients": ["sam.park@vertex.ai"],
+            "cc_recipients": ["james.wilson@quantumventures.vc"],
+            "bcc_recipients": [],
+            "recipient_profiles": None,
+            "first_name": "Sam",
+            "context": None,
+            "author_display_name": "Alex Chen",
+        }
+        params.update(kwargs)
+        return self.drafter._build_system_prompt(**params)
+
+    def test_prompt_separates_author_from_recipient(self) -> None:
+        prompt = self._prompt()
+        self.assertIn("AUTHOR / SENDER (YOU): Alex Chen", prompt)
+        self.assertIn(
+            "PRIMARY RECIPIENT (ADDRESS THIS PERSON): Sam (sam.park@vertex.ai)", prompt
+        )
+        self.assertIn("CC / BCC PARTICIPANTS", prompt)
+        self.assertIn("james.wilson@quantumventures.vc", prompt)
+
+    def test_prompt_forbids_addressing_the_author(self) -> None:
+        self.assertIn("NEVER address the email to this name", self._prompt())
+
+    def test_greeting_instruction_never_names_the_author(self) -> None:
+        prompt = self._prompt()
+        greeting_lines = [line for line in prompt.splitlines() if "GREETING TO USE" in line]
+        self.assertTrue(greeting_lines)
+        for line in greeting_lines:
+            self.assertNotIn("Alex", line)
+
+
+class SenderSalutationGuardTests(unittest.TestCase):
+    """``_post_process_draft`` must repair a salutation that addresses the author."""
+
+    def setUp(self) -> None:
+        self.drafter = QwenDrafter.__new__(QwenDrafter)
+        self.profile = UserStyleProfile(
+            profile_id="guard-test",
+            created_at=datetime.now(timezone.utc),
+            deterministic_stylometry=StylometryMetrics(
+                top_greetings=[{"pattern": "Hi {first_name},", "pct": 65.0}],
+                exact_signoff="Best,\nAlex",
+                avg_sentence_length_words=14.2,
+                avg_email_length_words=68.0,
+                avg_paragraph_count=2.8,
+            ),
+            global_style_card=GlobalStyleCard(
+                formality="semi-formal",
+                tone="clear",
+                directness="balanced",
+                vocabulary_level="advanced-technical",
+                sentence_structure="short & punchy",
+                formatting_preferences=[],
+                characteristic_phrases=[],
+                source="heuristic",
+                model="heuristic",
+                sampled_email_count=0,
+            ),
+            corpus_statistics=CorpusStatistics(
+                total_sent_emails=45, clean_emails_retained=45, top_recipients=[]
+            ),
+            global_learned_rules=[],
+        )
+
+    def _process(self, draft: str, **kwargs) -> str:
+        params = {
+            "signoff": "Best,\nAlex",
+            "greeting": "Hey Sam,",
+            "sender_first_name": "Alex",
+            "recipient_first_name": "Sam",
+        }
+        params.update(kwargs)
+        return self.drafter._post_process_draft(draft, self.profile, **params)
+
+    def test_sender_addressed_opening_becomes_recipient_greeting(self) -> None:
+        result = self._process("Hi Alex,\n\nFriday deploy is on track.")
+        self.assertTrue(result.startswith("Hey Sam,"), result)
+        self.assertNotIn("Hi Alex", result)
+
+    def test_recipient_addressed_opening_is_untouched(self) -> None:
+        result = self._process("Hi Sam,\n\nFriday deploy is on track.")
+        self.assertTrue(result.startswith("Hi Sam,"), result)
+
+    def test_guard_is_inert_when_both_names_match(self) -> None:
+        result = self._process(
+            "Hi Alex,\n\nBody.",
+            greeting="Hi Alex,",
+            recipient_first_name="Alex",
+        )
+        self.assertTrue(result.startswith("Hi Alex,"), result)
+
+    def test_signoff_present_exactly_once(self) -> None:
+        result = self._process("Hi Sam,\n\nBody.")
+        self.assertEqual(result.count("Best,\nAlex"), 1)
+        self.assertTrue(result.endswith("Best,\nAlex"))
+
+    def test_duplicate_signoff_is_collapsed(self) -> None:
+        result = self._process("Hi Sam,\n\nBody.\n\nBest,\nAlex\n\nBest,\nAlex")
+        self.assertEqual(result.count("Best,\nAlex"), 1)
+
+
+class LowConfidenceGroupCcDirectiveTests(unittest.TestCase):
+    """Low-confidence group CC must use a calm, minimal set of directives."""
+
+    def _resolve(self, *, confidence: str):
+        from backend.generation import context_resolver as resolver_module
+
+        original = resolver_module.assess_personalization_confidence
+
+        def fake(retrieved_emails, audience_type, account_id=None, thresholds=None, now_epoch=None):
+            return {
+                "level": confidence,
+                "reason": "test",
+                "fallback_applied": confidence == "low",
+                "signals": {
+                    "usable_example_count": 0 if confidence == "low" else 4,
+                    "audience_matched_count": 0 if confidence == "low" else 4,
+                    "audience_mismatched_count": 0,
+                    "top_similarity": None if confidence == "low" else 0.62,
+                    "avg_similarity": None if confidence == "low" else 0.55,
+                    "newest_age_days": None if confidence == "low" else 6.0,
+                    "median_age_days": None if confidence == "low" else 12.0,
+                },
+            }
+
+        resolver_module.assess_personalization_confidence = fake
+        retrieved = (
+            []
+            if confidence == "low"
+            else [
+                {
+                    "message_id": "g-1",
+                    "recipient_email": "sam.park@vertex.ai",
+                    "audience_mode": "group_cc",
+                    "similarity": 0.62,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "account_id": "account-A",
+                }
+            ]
+        )
+        try:
+            return resolve_draft_context(
+                to=["sam.park@vertex.ai"],
+                cc=["james.wilson@quantumventures.vc"],
+                bcc=[],
+                account_id="account-A",
+                retrieved_emails=retrieved,
+                recipient_profiles={
+                    "sam.park@vertex.ai": {
+                        "account_id": "account-A",
+                        "preferred_greeting": "Hey Sam,",
+                        "learned_rules_json": [
+                            "Casual tone okay - we've shipped 3 projects together",
+                            "Can reference internal shorthand like 'the usual Friday deploy'",
+                        ],
+                    }
+                },
+                global_profile={
+                    "account_id": "account-A",
+                    "deterministic_stylometry": {
+                        "exact_signoff": "Best,\nAlex",
+                        "avg_sentence_length_words": 14.2,
+                    },
+                    "global_style_card": {"formality": "semi-formal", "tone": "clear"},
+                    "global_learned_rules": ["No emojis, no exclamation marks"],
+                },
+            )
+        finally:
+            resolver_module.assess_personalization_confidence = original
+
+    def test_low_confidence_group_cc_directives_are_concise(self) -> None:
+        result = self._resolve(confidence="low")
+        directives = " ".join(result["policy_directives"]).lower()
+        # Suppressed rules are recorded, not narrated back to the model.
+        self.assertNotIn("casual tone okay", directives)
+        self.assertNotIn("usual friday deploy", directives)
+        # A calm inclusive hint replaces the prohibition stack.
+        self.assertTrue(
+            any(
+                "shared" in d.lower() or "everyone" in d.lower() or "inclusive" in d.lower()
+                for d in result["policy_directives"]
+            ),
+            result["policy_directives"],
+        )
+        self.assertLessEqual(len(result["policy_directives"]), 6, result["policy_directives"])
+
+    def test_low_confidence_group_cc_explainability_stays_accurate(self) -> None:
+        result = self._resolve(confidence="low")
+        explain = result["resolution_meta"]["explainability"]
+        suppressed_text = " ".join(
+            f"{item['rule']} {item['reason']}" for item in explain["suppressed_rules"]
+        )
+        self.assertIn("Casual tone okay", suppressed_text)
+        self.assertIn("usual Friday deploy", suppressed_text)
+        self.assertNotIn("usual Friday deploy", " ".join(explain["recipient_rules_used"]))
+        self.assertTrue(explain["default_style_used"])
+        self.assertTrue(explain["default_style_reason"])
+        self.assertEqual(explain["confidence_level"], "low")
+        self.assertEqual(explain["audience_type"], "group_cc")
+
+    def test_low_confidence_group_cc_keeps_concise_greeting(self) -> None:
+        result = self._resolve(confidence="low")
+        self.assertEqual(result["greeting"], "Hi Sam,")
+        self.assertEqual(result["signoff"], "Best,\nAlex")
+
+    def test_high_confidence_group_cc_keeps_strict_directives(self) -> None:
+        result = self._resolve(confidence="high")
+        self.assertEqual(
+            result["resolution_meta"]["explainability"]["confidence_level"], "high"
+        )
+        self.assertIn("Never use 'Hey' or 'Yo'", " ".join(result["policy_directives"]))
 
 
 if __name__ == "__main__":

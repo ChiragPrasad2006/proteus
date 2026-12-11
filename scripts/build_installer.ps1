@@ -31,6 +31,7 @@ Write-Host "[4/4] Checking Inno Setup Compiler (ISCC.exe)..."
 $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $Iscc) {
     $Candidates = @(
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
         "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
         "C:\Program Files\Inno Setup 6\ISCC.exe"
     )

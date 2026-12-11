@@ -183,6 +183,59 @@ def test_account_isolation() -> None:
     assert conf["signals"]["usable_example_count"] == 0
 
 
+def test_calibrated_thresholds_use_observed_minilm_bands() -> None:
+    """Thresholds must sit inside the real observed all-MiniLM-L12-v2 band."""
+    thresholds = ConfidenceThresholds()
+    assert thresholds.min_usable_similarity == 0.40
+    assert thresholds.high_min_similarity == 0.45
+    assert thresholds.high_min_examples == 3
+    assert thresholds.recent_window_days == 90.0
+
+
+def test_real_mid_band_matches_reach_high_confidence() -> None:
+    """0.5-0.7 cosine matches are genuine same-recipient evidence -> "high"."""
+    for similarity in (0.50, 0.55, 0.60, 0.65, 0.70):
+        examples = [
+            _make_example(similarity=similarity, days_ago=5.0)
+            for _ in range(3)
+        ]
+        conf = assess_personalization_confidence(examples, "1on1_private", account_id="acct-a")
+        assert conf["level"] == "high", (similarity, conf)
+        assert conf["fallback_applied"] is False
+        assert conf["signals"]["usable_example_count"] == 3
+
+
+def test_low_similarity_matches_are_rejected() -> None:
+    """Below the usable floor there is no usable evidence -> "low"."""
+    examples = [_make_example(similarity=0.25, days_ago=3.0) for _ in range(3)]
+    conf = assess_personalization_confidence(examples, "1on1_private", account_id="acct-a")
+    assert conf["level"] == "low"
+    assert conf["fallback_applied"] is True
+    assert conf["signals"]["usable_example_count"] == 0
+
+
+def test_anti_compensation_gate_survives_calibration() -> None:
+    """The hard gate must still force "low" regardless of similarity."""
+    examples = [
+        _make_example(audience_mode="1on1_private", similarity=0.95, days_ago=2.0)
+        for _ in range(5)
+    ]
+    conf = assess_personalization_confidence(examples, "group_cc", account_id="acct-a")
+    assert conf["level"] == "low"
+    assert conf["fallback_applied"] is True
+    assert conf["signals"]["audience_matched_count"] == 0
+    assert conf["signals"]["usable_example_count"] == 0
+
+
+def test_stale_evidence_stays_capped_at_medium() -> None:
+    """Old-but-similar evidence is usable, never "high"."""
+    examples = [_make_example(similarity=0.70, days_ago=200.0) for _ in range(4)]
+    conf = assess_personalization_confidence(examples, "1on1_private", account_id="acct-a")
+    assert conf["level"] == "medium"
+    assert conf["fallback_applied"] is False
+    assert conf["signals"]["newest_age_days"] >= 199.0
+
+
 def test_squared_l2_distance_maps_accurately_to_cosine_similarity() -> None:
     # For unit-normalized vectors, LanceDB L2^2 = 0.80 => cos_sim = 1 - 0.80/2 = 0.60 (>= high_min_similarity 0.55)
     examples = [
