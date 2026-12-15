@@ -8,9 +8,19 @@ const MISSING_CONFIG_CODES = new Set([
   'MISSING_ZOHO_OAUTH_CONFIG',
 ])
 
-/** Starts OAuth for the chosen provider; returns false only when local OAuth config is missing. */
+/** Starts OAuth for the chosen provider; checks status first so missing config never triggers a 400. */
 export async function startProviderSignIn(provider: OAuthProvider): Promise<boolean> {
   try {
+    const status =
+      provider === 'outlook'
+        ? await api.outlookAuthStatus()
+        : provider === 'zoho'
+          ? await api.zohoAuthStatus()
+          : await api.googleAuthStatus()
+    if (!status.configured) {
+      return false
+    }
+
     const result =
       provider === 'outlook'
         ? await api.outlookAuthStart()

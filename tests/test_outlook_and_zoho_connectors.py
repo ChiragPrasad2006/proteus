@@ -392,6 +392,63 @@ class TestZohoMailConnector(unittest.TestCase):
         self.assertEqual(sent_messages[0]["In-Reply-To"], "<inv-42@vendor.com>")
         self.assertEqual(sent_messages[0]["References"], "<inv-42@vendor.com>")
 
+    def test_zoho_actionable_400_error_diagnostics(self) -> None:
+        import imaplib
+
+        # 1. IMAP Access disabled
+        class ImapDisabledFake:
+            def __init__(self, host: str, port: int) -> None: pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def login(self, user: str, pwd: str) -> None:
+                raise imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] IMAP access is disabled for this account.")
+
+        with patch("backend.connectors.zoho_connector.imaplib.IMAP4_SSL", ImapDisabledFake):
+            res = self.client.post(
+                "/api/onboarding/connect-zoho",
+                json={"email": "kiran@zoho.in", "app_password": "app-pw-1234", "region": "in"},
+            )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(
+            res.json()["detail"],
+            "IMAP Access is turned off in your Zoho Mail settings. Open Zoho Mail → Settings → Mail Accounts → enable IMAP Access → Save, then retry.",
+        )
+
+        # 2. Auth failed (bad password / not an App-Specific Password)
+        class AuthFailedFake:
+            def __init__(self, host: str, port: int) -> None: pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def login(self, user: str, pwd: str) -> None:
+                raise imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] Invalid credentials")
+
+        with patch("backend.connectors.zoho_connector.imaplib.IMAP4_SSL", AuthFailedFake):
+            res = self.client.post(
+                "/api/onboarding/connect-zoho",
+                json={"email": "kiran@zoho.in", "app_password": "wrong-password", "region": "in"},
+            )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(
+            res.json()["detail"],
+            "Zoho rejected the password. Make sure 2FA is on, you generated an App-Specific Password (not your login password), and your Data Center (.in / .com / .eu) matches your account.",
+        )
+
+        # 3. Host / region unreachable
+        class UnreachableFake:
+            def __init__(self, host: str, port: int) -> None:
+                raise OSError("timed out connecting to Zoho")
+
+        with patch("backend.connectors.zoho_connector.imaplib.IMAP4_SSL", UnreachableFake):
+            res = self.client.post(
+                "/api/onboarding/connect-zoho",
+                json={"email": "kiran@zoho.com", "app_password": "app-pw-1234", "region": "eu"},
+            )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(
+            res.json()["detail"],
+            "Could not reach Zoho for region eu. Try switching Data Center between India (.in) and US (.com).",
+        )
+
 
 class TestPriorityPipelineCompatibilityAndIsolation(unittest.TestCase):
     def setUp(self) -> None:

@@ -25,7 +25,7 @@ const TIERS = [
     title: 'Think',
     art: 'lion',
     artAlt: "Lion's head held by Proteus — representing Fast Drafting mode",
-    copy: 'One local Qwen3:8B model, two working modes: the lion drafts quickly (think=false, sub-second); the serpent reasons deeply (think=true). Your corpus and contacts remain on disk.',
+    copy: 'One local Qwen3.5:9B model, two working modes: the lion drafts quickly (think=false, sub-second); the serpent reasons deeply (think=true). Your corpus and contacts remain on disk.',
   },
   {
     numeral: 'IV',
@@ -355,7 +355,7 @@ export function LandingPage() {
               telemetry.
             </h2>
             <div className="mt-14 flex flex-wrap gap-x-8 gap-y-4 font-mono text-[12px] uppercase tracking-[0.18em] text-paper-label">
-              {['SQLite', 'LanceDB', 'Ollama', 'Qwen3:8B', 'MIT'].map((item) => (
+              {['SQLite', 'LanceDB', 'Ollama', 'Qwen3.5:9B', 'MIT'].map((item) => (
                 <span key={item}>{item}</span>
               ))}
             </div>

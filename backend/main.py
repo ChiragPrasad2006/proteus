@@ -1410,8 +1410,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="Enter a valid Zoho Mail address.")
         app_password = request.app_password.strip()
 
-        connector = ZohoMailConnector(email_address=email, app_password=app_password, region=request.region)
         try:
+            connector = ZohoMailConnector(email_address=email, app_password=app_password, region=request.region)
             conn_info = connector.test_connection()
             raw_records = connector.fetch_sent_emails(request.limit)
         except ConnectorError as exc:

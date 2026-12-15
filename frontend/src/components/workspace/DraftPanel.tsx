@@ -8,6 +8,7 @@ import { DiffView } from '@/components/workspace/VersionDiff'
 import { IconButton } from '@/components/ui/IconButton'
 import { useCountdownSeconds } from '@/hooks/useCountdown'
 import { draftsForSession, useDraftState, useSelectedDraft } from '@/hooks/useDraftState'
+import { useHealth } from '@/hooks/useHealth'
 import { forgetRuleByText } from '@/lib/localAdapter'
 import { audienceFor, audienceInfo, draftWasEdited, friendlyName } from '@/lib/status'
 import { cn, isValidEmail } from '@/lib/utils'
@@ -25,6 +26,8 @@ export interface DraftPanelProps {
  */
 export function DraftPanel({ onClose }: DraftPanelProps) {
   const draft = useSelectedDraft()
+  const health = useHealth()
+  const activeModel = health.data?.generation?.model || health.data?.qwen?.model || 'qwen3.5:9b'
   const drafts = useDraftState((state) => state.drafts)
   const activeSessionId = useAppStore((state) => state.activeSessionId)
   const contacts = useAppStore((state) => state.contacts)
@@ -406,7 +409,7 @@ export function DraftPanel({ onClose }: DraftPanelProps) {
           </button>
           {detailsOpen ? (
             <dl className="space-y-1 px-5 pb-4 font-mono text-[12px] text-ink-muted">
-              <div className="flex gap-2"><dt className="shrink-0">model</dt><dd className="truncate text-ink">{draft.modelUsed || 'qwen3:8b'}</dd></div>
+              <div className="flex gap-2"><dt className="shrink-0">model</dt><dd className="truncate text-ink">{draft.modelUsed || activeModel}</dd></div>
               <div className="flex gap-2"><dt className="shrink-0">audience</dt><dd className="truncate text-ink">{audience.mode}</dd></div>
               {(() => {
                 const conf = (draft.resolutionMeta as { confidence?: { level?: string; signals?: { audience_matched_count?: number; newest_age_days?: number | null } } } | undefined)?.confidence

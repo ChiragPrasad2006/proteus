@@ -39,10 +39,15 @@ class Settings:
     ollama_url: str = field(
         default_factory=lambda: os.getenv("EMAIL_WRITER_OLLAMA_URL", "http://127.0.0.1:11434")
     )
-    # Upgraded to qwen3:8b as default model
-    model_name: str = field(default_factory=lambda: os.getenv("EMAIL_WRITER_MODEL_NAME", "qwen3:8b"))
+    # Upgraded to qwen3.5:9b as default model (respecting PROTEUS_MODEL override)
+    model_name: str = field(
+        default_factory=lambda: os.getenv("PROTEUS_MODEL")
+        or os.getenv("EMAIL_WRITER_MODEL_NAME", "qwen3.5:9b")
+    )
     ollama_fallback_model: str = field(
-        default_factory=lambda: os.getenv("EMAIL_WRITER_OLLAMA_FALLBACK_MODEL", "qwen3:8b")
+        default_factory=lambda: os.getenv("EMAIL_WRITER_OLLAMA_FALLBACK_MODEL")
+        or os.getenv("PROTEUS_MODEL")
+        or "qwen3.5:9b"
     )
     profiler_mode: str = field(default_factory=lambda: os.getenv("EMAIL_WRITER_PROFILER_MODE", "local"))
     minimum_clean_words: int = field(
@@ -70,9 +75,9 @@ class Settings:
         )
     )
 
-    # Ollama context window cap for qwen3:8b (8GB VRAM target)
+    # Ollama context window cap for qwen3.5:9b (8GB VRAM target)
     ollama_num_ctx: int = field(
-        default_factory=lambda: int(os.getenv("EMAIL_WRITER_OLLAMA_NUM_CTX", "8192"))
+        default_factory=lambda: int(os.getenv("EMAIL_WRITER_OLLAMA_NUM_CTX", "4096"))
     )
 
     # Google identity OAuth settings. Mailbox access is deliberately separate
@@ -85,7 +90,7 @@ class Settings:
     google_client_id: str = field(default_factory=lambda: os.getenv("GOOGLE_CLIENT_ID", "").strip())
     google_oauth_redirect_uri: str = field(
         default_factory=lambda: os.getenv(
-            "GOOGLE_OAUTH_REDIRECT_URI", "http://localhost:8000/api/auth/google/callback"
+            "GOOGLE_OAUTH_REDIRECT_URI", "http://127.0.0.1:8000/api/auth/google/callback"
         )
     )
     google_oauth_port: int = field(

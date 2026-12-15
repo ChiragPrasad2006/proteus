@@ -128,5 +128,47 @@ class FrontendFreshnessTests(unittest.TestCase):
             )
 
 
+class DefaultModelConfigTests(unittest.TestCase):
+    """Verify qwen3.5:9b defaults, PROTEUS_MODEL override, and local GGUF discovery."""
+
+    def test_settings_default_model_and_proteus_model_override(self) -> None:
+        from backend.config import Settings
+
+        saved_proteus = os.environ.pop("PROTEUS_MODEL", None)
+        saved_legacy = os.environ.pop("EMAIL_WRITER_MODEL_NAME", None)
+        saved_fallback = os.environ.pop("EMAIL_WRITER_OLLAMA_FALLBACK_MODEL", None)
+        try:
+            default_settings = Settings()
+            self.assertEqual(default_settings.model_name, "qwen3.5:9b")
+            self.assertEqual(default_settings.ollama_fallback_model, "qwen3.5:9b")
+            self.assertEqual(default_settings.google_oauth_redirect_uri, "http://127.0.0.1:8000/api/auth/google/callback")
+
+            os.environ["PROTEUS_MODEL"] = "qwen3.5:9b-custom"
+            overridden = Settings()
+            self.assertEqual(overridden.model_name, "qwen3.5:9b-custom")
+            self.assertEqual(overridden.ollama_fallback_model, "qwen3.5:9b-custom")
+        finally:
+            for key, val in (
+                ("PROTEUS_MODEL", saved_proteus),
+                ("EMAIL_WRITER_MODEL_NAME", saved_legacy),
+                ("EMAIL_WRITER_OLLAMA_FALLBACK_MODEL", saved_fallback),
+            ):
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
+    def test_launcher_local_gguf_lookup(self) -> None:
+        import tempfile
+
+        self.assertEqual(launcher.OLLAMA_MODEL, "qwen3.5:9b")
+        with tempfile.TemporaryDirectory() as directory:
+            models_dir = Path(directory)
+            self.assertIsNone(launcher._find_local_qwen35_gguf(models_dir))
+            gguf = models_dir / "Qwen3.5-9B-Q4_K_M.gguf"
+            gguf.write_bytes(b"gguf")
+            self.assertEqual(launcher._find_local_qwen35_gguf(models_dir), gguf)
+
+
 if __name__ == "__main__":
     unittest.main()

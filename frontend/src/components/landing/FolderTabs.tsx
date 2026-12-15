@@ -261,7 +261,7 @@ export function FolderTabs() {
                 </div>
 
                 <p className="mb-3 mt-8 font-mono text-[12px] uppercase tracking-[0.2em] text-fg-faint">
-                  LLM style card · Qwen3:8B
+                  LLM style card · Qwen3.5:9B
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {STYLE_CHIPS.map((chip) => (

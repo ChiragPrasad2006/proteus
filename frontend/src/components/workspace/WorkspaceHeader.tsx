@@ -54,8 +54,9 @@ export function WorkspaceHeader({ showDraftButton, titleOverride, participantsOv
 
   const health = useHealth()
   const backendOffline = health.isError
+  const activeModel = health.data?.generation?.model || health.data?.qwen?.model || 'qwen3.5:9b'
   const modelReady = !backendOffline && (health.data?.generation?.available === true || health.data?.qwen?.available === true)
-  const modelLabel = backendOffline ? 'Backend offline' : modelReady ? 'Local model · Ready' : 'Ollama offline'
+  const modelLabel = backendOffline ? 'Backend offline' : modelReady ? `${activeModel} · Ready` : 'Ollama offline'
 
   // Resolved recipient chips for the active session or inbox thread.
   const sessionDraft = draft ?? Object.values(drafts).filter((item) => item.sessionId === activeSessionId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
@@ -162,7 +163,7 @@ export function WorkspaceHeader({ showDraftButton, titleOverride, participantsOv
                   ) : (
                     <>
                       <li>1. Open a terminal and run <span className="font-mono text-paper">ollama serve</span>.</li>
-                      <li>2. If the model is missing: <span className="font-mono text-paper">ollama pull qwen3:8b</span>.</li>
+                      <li>2. If the model is missing: <span className="font-mono text-paper">ollama pull {activeModel}</span>.</li>
                       <li>3. Restart Proteus and reload this page.</li>
                     </>
                   )}

@@ -1,4 +1,4 @@
-import { Check, Copy, Lock, Loader2, Shield, Upload } from 'lucide-react'
+import { AlertCircle, Check, Copy, Lock, Loader2, Shield, Upload } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { ApiError, api } from '@/lib/api'
 import { OutlookSetupPanel, ProviderPillBar, ZohoSetupPanel, type MailboxProviderTab } from '@/components/auth/ProviderSetupPanels'
@@ -120,48 +120,145 @@ export function MailboxSetupGate({ account, onConnected, onAccountCreated }: {
               <button type="button" onClick={() => setTab('oauth')} className={`flex-1 border-b-2 px-3 py-3 font-mono text-[12px] uppercase tracking-wider transition-colors ${tab === 'oauth' ? 'border-ember-ink text-ember-ink font-semibold' : 'border-transparent text-ink-muted hover:text-ink'}`}><Shield className="mr-1 inline h-3.5 w-3.5" />Google OAuth</button>
             </div>
             {tab === 'app-password' ? (
-              <form onSubmit={connect}>
-                <ol className="mt-5 space-y-2.5 text-[12px] leading-relaxed text-ink/75">
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>Ensure <strong>2-Step Verification</strong> is enabled on your Google Account (<a href="https://myaccount.google.com/security" target="_blank" rel="noopener noreferrer" className="text-ember-ink underline underline-offset-2">https://myaccount.google.com/security ↗</a>).</li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>Click <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer" className="font-medium text-ember-ink underline underline-offset-2">Open Google App Passwords ↗</a> (opens in new tab).</li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>Enter <strong>Proteus</strong> as the app name and click <strong>Create</strong>.</li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>Copy the generated <strong>16-character password</strong> and paste it below (spaces are stripped automatically), then click <strong>Verify &amp; Unlock Workspace</strong>.</li>
+              <form onSubmit={connect} className="mt-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="font-mono text-[12px] uppercase tracking-wider text-ink-muted">Gmail · App Password (Recommended)</span>
+                  <span className="font-mono text-[12px] text-ink-faint">~2 min</span>
+                </div>
+                <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/80">
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>
+                    Open{' '}
+                    <a
+                      href="https://myaccount.google.com/signinoptions/two-step-verification"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Google 2-Step Verification ↗
+                    </a>{' '}
+                    and confirm it is <strong>ON</strong>.
+                  </li>
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
+                    Open{' '}
+                    <a
+                      href="https://myaccount.google.com/apppasswords"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Google App Passwords ↗
+                    </a>{' '}
+                    (direct link).
+                  </li>
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>
+                    Type <strong>Proteus</strong> in <em>App name</em> → click <strong>Create</strong>.
+                  </li>
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>
+                    Copy the 16-letter code shown in the yellow box, paste it below, and click{' '}
+                    <strong>Verify &amp; Unlock Workspace</strong>.
+                  </li>
                 </ol>
-                <div className="mt-5 font-mono text-[12px] text-ink/65">IMAP: imap.gmail.com:993 · SMTP: smtp.gmail.com:465</div>
+                <div className="mt-4 font-mono text-[12px] text-ink/65">IMAP: imap.gmail.com:993 · SMTP: smtp.gmail.com:465</div>
                 <label className="mt-3 block font-mono text-[12px] uppercase tracking-wider text-ink-muted">16-character App Password</label>
                 <input required type="password" value={password} onChange={(event) => setPassword(event.target.value.replace(/\s+/g, ''))} onPaste={(event) => { event.preventDefault(); setPassword(event.clipboardData.getData('text').replace(/\s+/g, '')) }} maxLength={16} className="mt-2 w-full rounded-[2px] border border-ink/20 bg-white/35 px-3 py-2 text-ink focus:border-ink/50 focus:outline-none" placeholder="xxxx xxxx xxxx xxxx" />
-                {error ? <p className="mt-3 text-sm text-ember-ink">{error}</p> : null}
+                {error ? (
+                  <div role="alert" className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{error}</span>
+                  </div>
+                ) : null}
                 <button disabled={busy || password.length !== 16} className="mt-5 inline-flex items-center gap-2 rounded-pill bg-ink px-5 py-2.5 text-sm font-medium text-paper disabled:opacity-50 hover:bg-ink/90">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{busy ? 'Verifying…' : 'Verify & Unlock Workspace'}</button>
               </form>
             ) : (
-              <form onSubmit={uploadCredentials} className="mt-5">
-                <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/75">
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer" className="text-ember-ink underline underline-offset-2">Google Cloud Console → Credentials ↗</a> and create or select a project.</li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>Go to <strong>APIs &amp; Services → Library</strong>, search <strong>Gmail API</strong>, and click <strong>Enable</strong>.</li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>Go to <strong>OAuth consent screen → External</strong>, fill in app name (<strong>Proteus</strong>), and add your Gmail address under <strong>Test users</strong>.</li>
+              <form onSubmit={uploadCredentials} className="mt-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="font-mono text-[12px] uppercase tracking-wider text-ink-muted">Gmail · Google OAuth (Advanced)</span>
+                  <span className="font-mono text-[12px] text-ink-faint">~5 min</span>
+                </div>
+                <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/80">
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>
+                    Open{' '}
+                    <a
+                      href="https://console.cloud.google.com/apis/library/gmail.googleapis.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Enable Gmail API ↗
+                    </a>{' '}
+                    → select/create a project → click <strong>Enable</strong>.
+                  </li>
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
+                    Open{' '}
+                    <a
+                      href="https://console.cloud.google.com/auth/overview"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Google Auth Platform → Overview ↗
+                    </a>{' '}
+                    → click <strong>Get Started</strong> → App name: <strong>Proteus</strong>, Audience: <strong>External</strong> →{' '}
+                    <strong>Create</strong>.
+                  </li>
+                  <li>
+                    <span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>
+                    Open{' '}
+                    <a
+                      href="https://console.cloud.google.com/auth/audience"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Audience → Test Users ↗
+                    </a>{' '}
+                    → click <strong>+ Add users</strong> → add your Gmail → <strong>Save</strong>.
+                  </li>
                   <li>
                     <span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>
-                    Under <strong>Credentials → + Create Credentials → OAuth client ID</strong>, choose <strong>Desktop app</strong> (or <strong>Web application</strong> with Authorized Redirect URI:
+                    Open{' '}
+                    <a
+                      href="https://console.cloud.google.com/auth/clients/create"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-ember-ink underline underline-offset-2"
+                    >
+                      Create OAuth Client ↗
+                    </a>{' '}
+                    → pick <strong>Web application</strong>, add Authorized redirect URI:
                     <div className="mt-2 flex items-center gap-2 rounded-[2px] border border-ink/15 bg-white/40 p-2">
-                      <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/80">{redirectUri}</code>
+                      <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/85">{redirectUri}</code>
                       <button
                         type="button"
                         onClick={() => void copyRedirectUri()}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/70 transition-colors hover:border-ink/50 hover:text-ink focus-visible:outline-none"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/75 transition-colors hover:border-ink/50 hover:text-ink focus-visible:outline-none"
                         aria-label="Copy redirect URI"
                       >
-                        {copiedRedirectUri ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        {copiedRedirectUri ? <Check className="h-3 w-3 text-foam-ink" /> : <Copy className="h-3 w-3" />}
                         {copiedRedirectUri ? 'Copied' : 'Copy'}
                       </button>
                     </div>
+                    <span className="mt-1.5 block">
+                      Click <strong>Create</strong> → click <strong>Download JSON</strong> <em>immediately</em> (Google hides the secret afterward) and upload below.
+                    </span>
                   </li>
-                  <li><span className="mr-2 font-mono text-[12px] text-ember-ink">05</span>Download the JSON file, upload it below (<code className="font-mono text-[12px] text-ink/75">POST /api/auth/google/upload-credentials</code>), and click <strong>Save &amp; Sign In with Google</strong>.</li>
                 </ol>
                 <label className="relative mt-5 flex cursor-pointer items-center justify-center gap-2 rounded-[2px] border border-dashed border-ink/25 p-6 font-mono text-[12px] text-ink/65 hover:border-ink/40">
                   <Upload className="h-5 w-5" />{credentialsJson ? 'File selected ✓' : 'Choose or drop client_secret.json'}
                   <input type="file" accept=".json" className="absolute inset-0 cursor-pointer opacity-0" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => setCredentialsJson(String(reader.result ?? '')); reader.readAsText(file) }} />
                 </label>
-                {error ? <p className="mt-3 text-sm text-ember-ink">{error}</p> : null}
+                {error ? (
+                  <div role="alert" className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{error}</span>
+                  </div>
+                ) : null}
                 <button type="submit" disabled={busy || !credentialsJson} className="mt-5 inline-flex items-center gap-2 rounded-pill bg-ink px-5 py-2.5 text-sm font-medium text-paper disabled:opacity-50 hover:bg-ink/90">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{busy ? 'Saving…' : 'Save & Sign In with Google'}</button>
               </form>
             )}

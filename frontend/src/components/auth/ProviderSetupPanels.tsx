@@ -1,4 +1,4 @@
-import { Check, Copy, Loader2, Lock, Shield } from 'lucide-react'
+import { AlertCircle, Check, Copy, Loader2, Lock, Shield } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { api } from '@/lib/api'
 import type { Account, ZohoRegion } from '@/types'
@@ -90,42 +90,56 @@ export function OutlookSetupPanel() {
 
   return (
     <form onSubmit={handleSubmit} className="mt-5">
-      <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/75">
+      <div className="mb-3 flex items-center justify-between">
+        <span className="font-mono text-[12px] uppercase tracking-wider text-ink-muted">Outlook / Microsoft 365 · OAuth2</span>
+        <span className="font-mono text-[12px] text-ink-faint">~4 min</span>
+      </div>
+      <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/80">
         <li>
           <span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>
           Open{' '}
           <a
-            href="https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+            href="https://portal.azure.com/#blade/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
             target="_blank"
             rel="noopener noreferrer"
             className="font-medium text-ember-ink underline underline-offset-2"
           >
-            Microsoft Entra / Azure App Registrations ↗
-          </a>
+            Azure App Registrations ↗
+          </a>{' '}
+          → click <strong>+ New registration</strong>.
         </li>
         <li>
           <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
-          Create a registration supporting <em>Accounts in any organizational directory and personal Microsoft accounts</em>.
+          Name: <strong>Proteus</strong> · Supported account types: select{' '}
+          <strong>Accounts in any organizational directory and personal Microsoft accounts</strong>.
         </li>
         <li>
           <span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>
-          Add Redirect URI:
+          Under <strong>Redirect URI</strong>, select <strong>Public client/native (mobile &amp; desktop)</strong> (or{' '}
+          <strong>Web</strong> if adding a Client Secret) and paste:
           <div className="mt-2 flex items-center gap-2 rounded-[2px] border border-ink/15 bg-white/40 p-2">
-            <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/80">{redirectUri}</code>
+            <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/85">{redirectUri}</code>
             <button
               type="button"
               onClick={() => void copyUri()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/70 transition-colors hover:border-ink/50 hover:text-ink"
+              className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/75 transition-colors hover:border-ink/50 hover:text-ink"
               aria-label="Copy Outlook redirect URI"
             >
               {copied ? <Check className="h-3 w-3 text-foam-ink" /> : <Copy className="h-3 w-3" />}
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
+          <span className="mt-1.5 block">Then click <strong>Register</strong>.</span>
         </li>
         <li>
           <span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>
-          Enable <strong>Allow public client flows</strong> (or create a Client Secret), copy the <strong>Application (client) ID</strong>, paste it below, and click <strong>Save &amp; Sign In with Microsoft</strong>.
+          Copy <strong>Application (client) ID</strong> from Overview. For public PKCE: open{' '}
+          <strong>Authentication</strong> in the left menu → set <strong>Allow public client flows</strong> to{' '}
+          <strong>Yes</strong> → <strong>Save</strong>.
+        </li>
+        <li>
+          <span className="mr-2 font-mono text-[12px] text-ember-ink">05</span>
+          Paste the Client ID below and click <strong>Save &amp; Sign In with Microsoft</strong>.
         </li>
       </ol>
 
@@ -162,7 +176,15 @@ export function OutlookSetupPanel() {
           </div>
         </div>
       </div>
-      {error ? <p className="mt-3 text-sm text-ember-ink">{error}</p> : null}
+      {error ? (
+        <div
+          role="alert"
+          className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      ) : null}
       <button
         type="submit"
         disabled={busy || !clientId.trim()}
@@ -198,7 +220,9 @@ export function ZohoSetupPanel({
   const [copied, setCopied] = useState(false)
 
   const activeRegion = ZOHO_REGIONS.find((r) => r.value === region) ?? ZOHO_REGIONS[0]
-  const securityUrl = `https://accounts.${activeRegion.domain}/home#security/security_pwd`
+  const mailSettingsUrl = `https://mail.${activeRegion.domain}`
+  const appPasswordUrl = `https://accounts.${activeRegion.domain}/home#security/app_password`
+  const apiConsoleUrl = `https://api-console.${activeRegion.domain}/`
   const redirectUri = 'http://127.0.0.1:8000/api/auth/zoho/callback'
 
   const handleAppPasswordSubmit = async (event: FormEvent) => {
@@ -300,26 +324,46 @@ export function ZohoSetupPanel({
 
       {zohoMode === 'app-password' ? (
         <form onSubmit={handleAppPasswordSubmit} className="mt-4">
-          <ol className="space-y-2 text-[12px] leading-relaxed text-ink/75">
+          <div className="mb-3 flex items-center justify-between">
+            <span className="font-mono text-[12px] uppercase tracking-wider text-ink-muted">Zoho Mail · App Password</span>
+            <span className="font-mono text-[12px] text-ink-faint">~3 min</span>
+          </div>
+          <ol className="space-y-2.5 text-[12px] leading-relaxed text-ink/80">
             <li>
               <span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>
-              Select your Zoho Data Center above (currently <strong>{activeRegion.label}</strong>).
-            </li>
-            <li>
-              <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
-              Open{' '}
+              <strong>Turn on IMAP first:</strong> Open{' '}
               <a
-                href={securityUrl}
+                href={mailSettingsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-medium text-ember-ink underline underline-offset-2"
               >
-                Zoho Account Security → App Passwords ↗
+                Zoho Mail Settings ↗
+              </a>{' '}
+              → click the <strong>Gear icon (Settings)</strong> → <strong>Mail Accounts</strong> → click your email → check{' '}
+              <strong>IMAP Access</strong> → <strong>Save</strong>.
+            </li>
+            <li>
+              <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
+              <strong>Create App Password:</strong> Open{' '}
+              <a
+                href={appPasswordUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-ember-ink underline underline-offset-2"
+              >
+                Zoho App Passwords ↗
               </a>
+              .
             </li>
             <li>
               <span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>
-              Generate a new App Password named <strong>Proteus</strong>, paste it below, and click <strong>Verify &amp; Unlock Workspace</strong>.
+              Click <strong>Generate New Password</strong> → enter <strong>Proteus</strong> → click <strong>Generate</strong>.
+            </li>
+            <li>
+              <span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>
+              Paste the generated password below (not your normal Zoho login password) and click{' '}
+              <strong>Verify &amp; Unlock Workspace</strong>.
             </li>
           </ol>
           <div className="mt-3 font-mono text-[12px] text-ink/65">
@@ -356,7 +400,15 @@ export function ZohoSetupPanel({
             placeholder="Paste Zoho App Password"
             className="mt-1.5 w-full rounded-[2px] border border-ink/20 bg-white/35 px-3 py-2 text-ink focus:border-ink/50 focus:outline-none"
           />
-          {error ? <p className="mt-3 text-sm text-ember-ink">{error}</p> : null}
+          {error ? (
+            <div
+              role="alert"
+              className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          ) : null}
           <button
             type="submit"
             disabled={busy || !email.trim() || !appPassword.trim()}
@@ -368,20 +420,41 @@ export function ZohoSetupPanel({
         </form>
       ) : (
         <form onSubmit={handleOAuthSubmit} className="mt-4 space-y-3">
-          <div className="text-[12px] leading-relaxed text-ink/75">
-            Create a Self Client / Server-based app in Zoho API Console with Redirect URI:
-            <div className="mt-2 flex items-center gap-2 rounded-[2px] border border-ink/15 bg-white/40 p-2">
-              <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/80">{redirectUri}</code>
-              <button
-                type="button"
-                onClick={() => void copyUri()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/70 hover:border-ink/50 hover:text-ink"
+          <ol className="space-y-2 text-[12px] leading-relaxed text-ink/80">
+            <li>
+              <span className="mr-2 font-mono text-[12px] text-ember-ink">01</span>
+              Open{' '}
+              <a
+                href={apiConsoleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-ember-ink underline underline-offset-2"
               >
-                {copied ? <Check className="h-3 w-3 text-foam-ink" /> : <Copy className="h-3 w-3" />}
-                {copied ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-          </div>
+                Zoho API Console ↗
+              </a>{' '}
+              → click <strong>Add Client</strong> → choose <strong>Server-based Applications</strong>.
+            </li>
+            <li>
+              <span className="mr-2 font-mono text-[12px] text-ember-ink">02</span>
+              Add Authorized Redirect URI:
+              <div className="mt-2 flex items-center gap-2 rounded-[2px] border border-ink/15 bg-white/40 p-2">
+                <code className="min-w-0 flex-1 break-all font-mono text-[12px] text-ink/85">{redirectUri}</code>
+                <button
+                  type="button"
+                  onClick={() => void copyUri()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-ink/20 px-2 py-1 font-mono text-[12px] uppercase tracking-wider text-ink/75 hover:border-ink/50 hover:text-ink"
+                  aria-label="Copy Zoho redirect URI"
+                >
+                  {copied ? <Check className="h-3 w-3 text-foam-ink" /> : <Copy className="h-3 w-3" />}
+                  {copied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </li>
+            <li>
+              <span className="mr-2 font-mono text-[12px] text-ember-ink">03</span>
+              Copy the <strong>Client ID</strong> and <strong>Client Secret</strong> below and click <strong>Save &amp; Sign In with Zoho</strong>.
+            </li>
+          </ol>
           <div>
             <label className="block font-mono text-[12px] uppercase tracking-wider text-ink-muted">Zoho Client ID</label>
             <input
@@ -401,7 +474,15 @@ export function ZohoSetupPanel({
               className="mt-1.5 w-full rounded-[2px] border border-ink/20 bg-white/35 px-3 py-2 font-mono text-[12px] text-ink focus:border-ink/50 focus:outline-none"
             />
           </div>
-          {error ? <p className="mt-3 text-sm text-ember-ink">{error}</p> : null}
+          {error ? (
+            <div
+              role="alert"
+              className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          ) : null}
           <button
             type="submit"
             disabled={busy || !oauthClientId.trim() || !oauthClientSecret.trim()}

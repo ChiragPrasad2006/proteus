@@ -1,6 +1,7 @@
 import { ArrowUp } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useDraftState, useSelectedDraft } from '@/hooks/useDraftState'
+import { useHealth } from '@/hooks/useHealth'
 import { cn } from '@/lib/utils'
 import { useComposerBus } from '@/stores/useComposerBus'
 import type { RecipientContact } from '@/types'
@@ -35,6 +36,8 @@ export function Composer({ busy, onSend, contacts, autoFocus = false }: Composer
   const consume = useComposerBus((state) => state.consume)
   const refine = useDraftState((state) => state.refine)
   const activeDraft = useSelectedDraft()
+  const health = useHealth()
+  const activeModel = health.data?.generation?.model || health.data?.qwen?.model
 
   // Consume cross-component insert requests (chips, pills, edit & resend).
   // Render-phase adjustment (previous-value-in-state) avoids cascading effects.
@@ -186,7 +189,7 @@ export function Composer({ busy, onSend, contacts, autoFocus = false }: Composer
           </button>
         </div>
         <p className="mt-2 px-1 font-mono text-[12px] text-paper-muted">
-          Enter to send · Shift+Enter for new line · Runs locally on your device
+          Enter to send · Shift+Enter for new line · {activeModel ? `Runs locally · ${activeModel}` : 'Runs locally on your device'}
         </p>
       </div>
     </div>

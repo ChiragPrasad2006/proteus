@@ -4,7 +4,7 @@ Proteus Launcher - Standalone Windows executable for the Proteus email agent.
 
 This script manages the complete Proteus stack:
 1. Sets up environment variables (HF_HOME, EMAIL_WRITER_LOCAL_DATA_DIR)
-2. Starts Ollama if not running, verifies qwen3:8b model (with GPU warm-up)
+2. Starts Ollama if not running, verifies qwen3.5:9b model (with GPU warm-up)
 3. Builds frontend (npm run build) if needed
 4. Starts FastAPI backend and polls for health
 5. Opens browser to http://127.0.0.1:8000 (single-port serving)
@@ -47,7 +47,10 @@ BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = 8000
 FRONTEND_DIR = APP_ROOT / "frontend"
 OLLAMA_URL = "http://127.0.0.1:11434"
-OLLAMA_MODEL = "qwen3:8b"
+OLLAMA_MODEL = os.getenv("PROTEUS_MODEL") or "qwen3.5:9b"
+OLLAMA_FALLBACK_MODEL = "qwen3:8b"
+LOCAL_MODELS_DIR = Path(os.getenv("PROTEUS_MODELS_DIR", r"D:\models"))
+ACTIVE_OLLAMA_MODEL = OLLAMA_MODEL
 HEALTH_ENDPOINT = f"http://{BACKEND_HOST}:{BACKEND_PORT}/api/health"
 FRONTEND_DIST = FRONTEND_DIR / "dist"
 
@@ -171,12 +174,83 @@ def setup_environment() -> None:
     log("Ollama VRAM defaults: num_parallel=1, max_loaded_models=1, context=4096, flash_attention=1")
 
 
+def _find_local_qwen35_gguf(models_dir: Path = LOCAL_MODELS_DIR) -> Optional[Path]:
+    """Locate a local Qwen 3.5 9B GGUF file in D:/models if present."""
+    if not models_dir.is_dir():
+        return None
+    preferred = models_dir / "Qwen3.5-9B-Q4_K_M.gguf"
+    if preferred.is_file():
+        return preferred
+    for path in sorted(models_dir.glob("*.gguf")):
+        lowered = path.name.lower()
+        if "qwen3.5" in lowered and "9b" in lowered:
+            return path
+    return None
+
+
+def _register_gguf_with_ollama(model_name: str, gguf_path: Path, num_ctx: int = 4096) -> bool:
+    """Write a temporary Modelfile for a local GGUF and register it via `ollama create`."""
+    import tempfile
+
+    modelfile_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".Modelfile",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            handle.write(f"FROM {gguf_path}\nPARAMETER num_ctx {num_ctx}\n")
+            modelfile_path = Path(handle.name)
+        log(f"Registering {model_name} from local GGUF: {gguf_path}")
+        result = subprocess.run(
+            ["ollama", "create", model_name, "-f", str(modelfile_path)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if result.returncode == 0:
+            log(f"Model {model_name} registered from {gguf_path}")
+            return True
+        log(f"WARNING: ollama create {model_name} failed: {result.stderr.strip()}")
+    except Exception as exc:
+        log(f"WARNING: Failed to register local GGUF {gguf_path}: {exc}")
+    finally:
+        if modelfile_path is not None:
+            try:
+                modelfile_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return False
+
+
+def _pull_ollama_model(model_name: str) -> bool:
+    """Pull an Ollama model by tag, returning True on success."""
+    log(f"Pulling {model_name} from Ollama registry...")
+    try:
+        result = subprocess.run(
+            ["ollama", "pull", model_name],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if result.returncode == 0:
+            log(f"Model {model_name} pulled successfully")
+            return True
+        log(f"WARNING: Failed to pull {model_name}: {result.stderr.strip()}")
+    except subprocess.TimeoutExpired:
+        log(f"WARNING: Pulling {model_name} timed out")
+    except Exception as exc:
+        log(f"WARNING: Failed to pull {model_name}: {exc}")
+    return False
+
+
 def ensure_ollama() -> bool:
-    """Ensure Ollama is running and qwen3:8b model is available."""
-    global ollama_process
+    """Ensure Ollama is running and qwen3.5:9b (or local/fallback model) is available."""
+    global ollama_process, ACTIVE_OLLAMA_MODEL
 
     log("=" * 60)
-    log("[2/5] Checking Ollama & qwen3:8b...")
+    log(f"[2/5] Checking Ollama & {OLLAMA_MODEL}...")
     log("=" * 60)
 
     # Check if Ollama API is responding
@@ -209,56 +283,42 @@ def ensure_ollama() -> bool:
     else:
         log("Ollama is already running")
 
-    # Check if qwen3:8b model is pulled
+    # Check if preferred model is installed; otherwise check D:/models or pull primary/fallback
     success, data = check_url(f"{OLLAMA_URL}/api/tags", timeout=5.0)
-    if success and data:
-        models = [m.get("name", "") for m in data.get("models", [])]
-        if any(OLLAMA_MODEL in m for m in models):
-            log(f"Model {OLLAMA_MODEL} is already available")
-        else:
-            log(f"Model {OLLAMA_MODEL} not found. Pulling...")
-            try:
-                result = subprocess.run(
-                    ["ollama", "pull", OLLAMA_MODEL],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                if result.returncode != 0:
-                    log(f"ERROR: Failed to pull {OLLAMA_MODEL}: {result.stderr}")
-                    return False
-                log(f"Model {OLLAMA_MODEL} pulled successfully")
-            except subprocess.TimeoutExpired:
-                log(f"ERROR: Pulling {OLLAMA_MODEL} timed out")
-                return False
-            except Exception as e:
-                log(f"ERROR: Failed to pull model: {e}")
-                return False
-    else:
-        log(f"Model {OLLAMA_MODEL} not found. Pulling...")
-        try:
-            result = subprocess.run(
-                ["ollama", "pull", OLLAMA_MODEL],
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            if result.returncode != 0:
-                log(f"ERROR: Failed to pull {OLLAMA_MODEL}: {result.stderr}")
-                return False
-            log(f"Model {OLLAMA_MODEL} pulled successfully")
-        except subprocess.TimeoutExpired:
-            log(f"ERROR: Pulling {OLLAMA_MODEL} timed out")
-            return False
-        except Exception as e:
-            log(f"ERROR: Failed to pull model: {e}")
-            return False
+    models = [m.get("name", "") for m in data.get("models", [])] if (success and data) else []
+    active_model = OLLAMA_MODEL
 
-    # GPU warm-up: send a tiny inference request to load qwen3:8b into VRAM
-    log(f"Warming up {OLLAMA_MODEL} on GPU (keep_alive=30m)...")
+    if any(OLLAMA_MODEL in m for m in models):
+        log(f"Model {OLLAMA_MODEL} is already available")
+    else:
+        log(f"Model {OLLAMA_MODEL} not found in Ollama.")
+        registered = False
+        if OLLAMA_MODEL.startswith("qwen3.5"):
+            local_gguf = _find_local_qwen35_gguf()
+            if local_gguf is not None:
+                registered = _register_gguf_with_ollama(OLLAMA_MODEL, local_gguf, num_ctx=4096)
+
+        if not registered and not _pull_ollama_model(OLLAMA_MODEL):
+            if OLLAMA_FALLBACK_MODEL != OLLAMA_MODEL:
+                log(f"Falling back to {OLLAMA_FALLBACK_MODEL}...")
+                if any(OLLAMA_FALLBACK_MODEL in m for m in models) or _pull_ollama_model(OLLAMA_FALLBACK_MODEL):
+                    active_model = OLLAMA_FALLBACK_MODEL
+                    os.environ["PROTEUS_MODEL"] = OLLAMA_FALLBACK_MODEL
+                    os.environ["EMAIL_WRITER_MODEL_NAME"] = OLLAMA_FALLBACK_MODEL
+                    os.environ["EMAIL_WRITER_OLLAMA_FALLBACK_MODEL"] = OLLAMA_FALLBACK_MODEL
+                else:
+                    log(f"ERROR: Neither {OLLAMA_MODEL} nor fallback {OLLAMA_FALLBACK_MODEL} could be prepared")
+                    return False
+            else:
+                return False
+
+    ACTIVE_OLLAMA_MODEL = active_model
+
+    # GPU warm-up: send a tiny inference request to load the active model into VRAM
+    log(f"Warming up {active_model} on GPU (keep_alive=30m)...")
     try:
         warmup_payload = {
-            "model": OLLAMA_MODEL,
+            "model": active_model,
             "messages": [{"role": "user", "content": "hi"}],
             "stream": False,
             "think": False,
@@ -272,7 +332,7 @@ def ensure_ollama() -> bool:
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             if resp.status == 200:
-                log(f"{OLLAMA_MODEL} loaded into GPU VRAM and warmed up")
+                log(f"{active_model} loaded into GPU VRAM and warmed up")
             else:
                 log(f"Warm-up request returned {resp.status}, continuing anyway")
     except Exception as e:
@@ -498,7 +558,7 @@ def main() -> int:
     print("=" * 60)
     print(f"  Backend API + UI : http://{BACKEND_HOST}:{BACKEND_PORT}")
     print(f"  API Health       : {HEALTH_ENDPOINT}")
-    print(f"  Ollama           : {OLLAMA_URL} (model: {OLLAMA_MODEL})")
+    print(f"  Ollama           : {OLLAMA_URL} (model: {ACTIVE_OLLAMA_MODEL})")
     print()
     print("  Press Ctrl+C to stop all services")
     print("=" * 60)

@@ -16,20 +16,21 @@ export function useHealth() {
   })
 }
 
-/** Derive the Qwen3:8B runtime badge shown in the workspace header. */
-export function useRuntimeStatus(modelLabel = 'Qwen3:8B'): RuntimeStatus {
+/** Derive the active local model runtime badge shown in the workspace header. */
+export function useRuntimeStatus(modelLabel?: string): RuntimeStatus {
   const { data, isLoading, isError } = useHealth()
+  const resolvedLabel = data?.generation?.model || data?.qwen?.model || modelLabel || 'qwen3.5:9b'
 
   if (isLoading) {
-    return { label: modelLabel, state: 'loading', detail: 'Checking local runtime…' }
+    return { label: resolvedLabel, state: 'loading', detail: 'Checking local runtime…' }
   }
   if (isError || !data) {
-    return { label: modelLabel, state: 'offline', detail: 'Backend not reachable' }
+    return { label: resolvedLabel, state: 'offline', detail: 'Backend not reachable' }
   }
   const generationReady = data.generation?.available === true || data.qwen?.available === true
   if (!generationReady) {
-    return { label: modelLabel, state: 'offline', detail: 'Model not loaded' }
+    return { label: resolvedLabel, state: 'offline', detail: 'Model not loaded' }
   }
   const gpu = data.gpu?.available ? `GPU · ${data.gpu.name ?? 'ready'}` : 'CPU'
-  return { label: modelLabel, state: 'online', detail: gpu }
+  return { label: resolvedLabel, state: 'online', detail: gpu }
 }

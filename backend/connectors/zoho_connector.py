@@ -26,6 +26,82 @@ from backend.connectors.imap_mbox import ImapConnector, email_message_to_raw, ht
 from backend.schemas import OutboundEmailRequest, RawSentEmail, SendReceipt
 
 
+def _classify_zoho_error(exc: Exception, region: str) -> tuple[int, str]:
+    """Return (priority, plain-English message) for a Zoho IMAP/SMTP failure.
+
+    Priority: 0 = IMAP disabled, 1 = auth failure, 2 = host/region unreachable.
+    """
+    raw_msg = str(exc)
+    lower = raw_msg.lower()
+
+    if (
+        ("imap" in lower and any(kw in lower for kw in ("disabled", "not enabled", "enable imap", "turn on", "turned off", "access is off")))
+        or any(kw in lower for kw in ("imap access", "pop/imap", "protocol disabled", "imap_disabled"))
+    ):
+        return (
+            0,
+            "IMAP Access is turned off in your Zoho Mail settings. Open Zoho Mail → Settings → Mail Accounts → enable IMAP Access → Save, then retry.",
+        )
+
+    if (
+        isinstance(exc, (smtplib.SMTPAuthenticationError, imaplib.IMAP4.error))
+        and not any(kw in lower for kw in ("timed out", "timeout", "unreachable", "connection refused", "getaddrinfo", "eof"))
+    ) or any(
+        kw in lower
+        for kw in (
+            "authenticationfailed",
+            "authentication failed",
+            "invalid credentials",
+            "invalid username",
+            "invalid password",
+            "535",
+            "application-specific",
+            "app-specific",
+            "app password",
+            "login failed",
+            "bad login",
+        )
+    ):
+        return (
+            1,
+            "Zoho rejected the password. Make sure 2FA is on, you generated an App-Specific Password (not your login password), and your Data Center (.in / .com / .eu) matches your account.",
+        )
+
+    if isinstance(exc, (OSError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)) or any(
+        kw in lower
+        for kw in (
+            "timed out",
+            "timeout",
+            "unreachable",
+            "getaddrinfo",
+            "name or service",
+            "connection refused",
+            "connection reset",
+            "network",
+            "ssl",
+            "eof",
+        )
+    ):
+        return (
+            2,
+            f"Could not reach Zoho for region {region}. Try switching Data Center between India (.in) and US (.com).",
+        )
+
+    return (
+        1,
+        "Zoho rejected the password. Make sure 2FA is on, you generated an App-Specific Password (not your login password), and your Data Center (.in / .com / .eu) matches your account.",
+    )
+
+
+def _best_zoho_error_message(errors: list[Exception], region: str) -> str:
+    """Pick the most actionable plain-English diagnostic from candidate connection errors."""
+    if not errors:
+        return f"Could not reach Zoho for region {region}. Try switching Data Center between India (.in) and US (.com)."
+    ranked = [_classify_zoho_error(err, region) for err in errors]
+    ranked.sort(key=lambda item: item[0])
+    return ranked[0][1]
+
+
 class ZohoMailConnector(BaseEmailConnector):
     """Zoho Mail App-Specific Password IMAP/SMTP connector with regional DC + pro/free fallback."""
 
@@ -78,16 +154,16 @@ class ZohoMailConnector(BaseEmailConnector):
             imap_candidates.append(self.imap_free_host)
 
         working_imap: str | None = None
-        last_imap_exc: Exception | None = None
+        imap_errors: list[Exception] = []
         for candidate in imap_candidates:
             try:
                 self._try_imap_login(candidate)
                 working_imap = candidate
                 break
             except (imaplib.IMAP4.error, OSError) as exc:
-                last_imap_exc = exc
+                imap_errors.append(exc)
         if working_imap is None:
-            raise ConnectorError("Zoho IMAP sign-in failed. Check your email, region, and App Password.") from last_imap_exc
+            raise ConnectorError(_best_zoho_error_message(imap_errors, self.region)) from imap_errors[-1]
         self.imap_host = working_imap
 
         smtp_candidates = [self.smtp_host]
@@ -100,16 +176,16 @@ class ZohoMailConnector(BaseEmailConnector):
             smtp_candidates = [self.smtp_free_host, self.smtp_host]
 
         working_smtp: str | None = None
-        last_smtp_exc: Exception | None = None
+        smtp_errors: list[Exception] = []
         for candidate in smtp_candidates:
             try:
                 self._try_smtp_login(candidate)
                 working_smtp = candidate
                 break
             except (smtplib.SMTPException, OSError) as exc:
-                last_smtp_exc = exc
+                smtp_errors.append(exc)
         if working_smtp is None:
-            raise ConnectorError("Zoho SMTP sign-in failed. Check your email, region, and App Password.") from last_smtp_exc
+            raise ConnectorError(_best_zoho_error_message(smtp_errors, self.region)) from smtp_errors[-1]
         self.smtp_host = working_smtp
 
         return {
@@ -161,7 +237,8 @@ class ZohoMailConnector(BaseEmailConnector):
         except ConnectorError:
             raise
         except (imaplib.IMAP4.error, OSError) as exc:
-            raise ConnectorError(f"Unable to retrieve Zoho Sent mail: {exc}") from exc
+            _, detail = _classify_zoho_error(exc, self.region)
+            raise ConnectorError(detail) from exc
 
     def _imap_delegate(self) -> ImapConnector:
         return ImapConnector(

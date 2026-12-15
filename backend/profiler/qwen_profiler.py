@@ -94,12 +94,17 @@ class QwenStyleProfiler:
             ollama_error = str(exc)
         exported_hf = (self.settings.exported_model_dir / "config.json").is_file()
         gguf_files = list(self.settings.exported_model_dir.rglob("*.gguf")) if self.settings.exported_model_dir.exists() else []
+        active_model = next(
+            (model for model in self.settings.ollama_models if model in ollama_models),
+            self.settings.model_name,
+        )
         return {
             "ollama_url": self.settings.ollama_url,
             "ollama_available_models": ollama_models,
             "preferred_ollama_model_available": any(
                 model in ollama_models for model in self.settings.ollama_models
             ),
+            "model": active_model,
             "ollama_error": ollama_error,
             "exported_transformers_model_available": exported_hf,
             "local_gguf_available": bool(gguf_files),

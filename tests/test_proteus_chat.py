@@ -351,7 +351,7 @@ class InPlaceDraftTweakTests(_ChatTestBase):
         from backend.generation import QwenDrafter
 
         account_id, account_settings = self._demo_seed_and_profile("chirag@expano.in")
-        account_settings = replace(account_settings, model_name="qwen3:8b")
+        account_settings = replace(account_settings, model_name="qwen3.5:9b")
         profile = ProfileStore(account_settings).load_profile()
         self.assertIsNotNone(profile)
         assert profile is not None
@@ -375,7 +375,7 @@ class InPlaceDraftTweakTests(_ChatTestBase):
         self.assertIn("Hi, quick update.", revised["body"])
         self.assertIn("Best,", revised["body"])  # fallback sign-off from profile
         payload = post.call_args.kwargs["json"]
-        self.assertEqual(payload["model"], "qwen3:8b")
+        self.assertEqual(payload["model"], "qwen3.5:9b")
         self.assertIs(payload["think"], False)
         self.assertEqual(payload["format"], "json")
         self.assertIn("Formality:", payload["messages"][0]["content"])

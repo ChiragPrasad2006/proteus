@@ -77,12 +77,17 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             ollama_error = str(exc)
 
         exported_hf = (self.settings.exported_model_dir / "config.json").is_file()
+        active_model = next(
+            (m for m in self.settings.ollama_models if m in ollama_models),
+            self.settings.model_name,
+        )
         return {
             "ollama_url": self.settings.ollama_url,
             "ollama_available_models": ollama_models,
             "preferred_ollama_model_available": any(
                 m in ollama_models for m in self.settings.ollama_models
             ),
+            "model": active_model,
             "ollama_error": ollama_error,
             "exported_transformers_model_available": exported_hf,
             "profiler_mode": self.settings.profiler_mode,
