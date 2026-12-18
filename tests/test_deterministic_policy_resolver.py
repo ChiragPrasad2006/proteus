@@ -211,6 +211,149 @@ class ResolverUnitTests(unittest.TestCase):
         # Neither B's greeting nor B's rules survive; a clean default is used.
         self.assertEqual(foreign["greeting"], "Hello,")
 
+    def test_recipient_signoff_suppresses_conflicting_global_signoff_rule(self) -> None:
+        global_signoff_rule = "Sign off with exactly 'Best,\\nAlex'"
+        examples = [
+            {
+                **_example("1on1_private", f"m-{i}"),
+                "recipient_email": "elena.rossi@designstudio.agency",
+                "signoff": "Talk soon,\nAlex",
+                "similarity": 0.75,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            for i in range(3)
+        ]
+        result = resolve_draft_context(
+            to=["elena.rossi@designstudio.agency"],
+            cc=[],
+            bcc=[],
+            account_id="account-A",
+            retrieved_emails=examples,
+            recipient_profiles={
+                "elena.rossi@designstudio.agency": {
+                    "account_id": "account-A",
+                    "preferred_greeting": "Hey Elena,",
+                    "learned_rules_json": [],
+                }
+            },
+            global_profile={
+                "account_id": "account-A",
+                "deterministic_stylometry": {
+                    "exact_signoff": "Best,\nAlex",
+                    "avg_sentence_length_words": 14.2,
+                },
+                "global_learned_rules": [global_signoff_rule, "Lead with the ask"],
+            },
+        )
+        self.assertEqual(result["signoff"], "Talk soon,\nAlex")
+        self.assertIn(global_signoff_rule, result["suppressed_rules"])
+        self.assertNotIn(f"Global rule: {global_signoff_rule}", result["applied_rules"])
+        self.assertIn("Global rule: Lead with the ask", result["applied_rules"])
+        self.assertTrue(
+            any(
+                item["rule"] == global_signoff_rule
+                and item["reason"] == "Overridden by recipient-specific sign-off"
+                for item in result["resolution_meta"]["explainability"]["suppressed_rules"]
+            )
+        )
+
+    def test_recipient_signoff_override_disabled_on_group_cc_and_low_confidence(self) -> None:
+        global_signoff_rule = "Sign off with exactly 'Best,\\nAlex'"
+        profiles = {
+            "elena.rossi@designstudio.agency": {
+                "account_id": "account-A",
+                "preferred_greeting": "Hey Elena,",
+                "preferred_signoff": "Talk soon,\nAlex",
+                "learned_rules_json": [],
+            }
+        }
+        global_prof = {
+            "account_id": "account-A",
+            "deterministic_stylometry": {
+                "exact_signoff": "Best,\nAlex",
+                "avg_sentence_length_words": 14.2,
+            },
+            "global_learned_rules": [global_signoff_rule],
+        }
+        # Low-confidence 1:1 fallback suppresses recipient signoff -> keeps global rule
+        low_res = resolve_draft_context(
+            to=["elena.rossi@designstudio.agency"],
+            cc=[],
+            bcc=[],
+            account_id="account-A",
+            retrieved_emails=[],
+            recipient_profiles=profiles,
+            global_profile=global_prof,
+        )
+        self.assertEqual(low_res["signoff"], "Best,\nAlex")
+        self.assertIn(f"Global rule: {global_signoff_rule}", low_res["applied_rules"])
+        self.assertNotIn(global_signoff_rule, low_res["suppressed_rules"])
+
+        # Group CC suppresses recipient signoff -> keeps global rule
+        cc_res = resolve_draft_context(
+            to=["elena.rossi@designstudio.agency"],
+            cc=["watcher@example.com"],
+            bcc=[],
+            account_id="account-A",
+            retrieved_emails=[],
+            recipient_profiles=profiles,
+            global_profile=global_prof,
+        )
+        self.assertEqual(cc_res["signoff"], "Best,\nAlex")
+        self.assertIn(f"Global rule: {global_signoff_rule}", cc_res["applied_rules"])
+        self.assertNotIn(global_signoff_rule, cc_res["suppressed_rules"])
+
+    def test_negated_formality_rules_stay_active_in_group_and_broadcast(self) -> None:
+        negated_global = "No emojis, no exclamation marks"
+        negated_recipient = "Never use casual greetings - board members may be BCC'd"
+        also_negated = "Avoid slang, informal phrasing, or banter without prior context"
+        positive_mixed = "Use casual tone, no emojis"
+        profiles = {
+            "james.wilson@quantumventures.vc": {
+                "account_id": "account-A",
+                "preferred_greeting": "Hello James,",
+                "learned_rules_json": [negated_recipient],
+            }
+        }
+        global_prof = {
+            "account_id": "account-A",
+            "deterministic_stylometry": {"exact_signoff": "Best,\nAlex"},
+            "global_learned_rules": [negated_global, also_negated, positive_mixed],
+        }
+        group_res = resolve_draft_context(
+            to=["james.wilson@quantumventures.vc"],
+            cc=["thomas.ng@regulatory.gov"],
+            bcc=[],
+            account_id="account-A",
+            retrieved_emails=[],
+            recipient_profiles=profiles,
+            global_profile=global_prof,
+        )
+        self.assertIn(f"Global rule: {negated_global}", group_res["applied_rules"])
+        self.assertIn(f"Global rule: {also_negated}", group_res["applied_rules"])
+        self.assertIn(
+            f"Recipient rule for james.wilson@quantumventures.vc: {negated_recipient}",
+            group_res["applied_rules"],
+        )
+        self.assertNotIn(negated_global, group_res["suppressed_rules"])
+        self.assertNotIn(negated_recipient, group_res["suppressed_rules"])
+        self.assertIn(positive_mixed, group_res["suppressed_rules"])
+
+        bcc_res = resolve_draft_context(
+            to=["james.wilson@quantumventures.vc"],
+            cc=[],
+            bcc=["board@example.com"],
+            account_id="account-A",
+            retrieved_emails=[],
+            recipient_profiles=profiles,
+            global_profile=global_prof,
+        )
+        self.assertIn(f"Global rule: {negated_global}", bcc_res["applied_rules"])
+        self.assertIn(f"Global rule: {also_negated}", bcc_res["applied_rules"])
+        self.assertNotIn(negated_global, bcc_res["suppressed_rules"])
+        self.assertNotIn(also_negated, bcc_res["suppressed_rules"])
+        self.assertIn(positive_mixed, bcc_res["suppressed_rules"])
+
 
 class _APITestBase(unittest.TestCase):
     """Temp-dir app/client fixtures with all model/embedder I/O mocked out."""
@@ -723,6 +866,50 @@ class LowConfidenceGroupCcDirectiveTests(unittest.TestCase):
             result["resolution_meta"]["explainability"]["confidence_level"], "high"
         )
         self.assertIn("Never use 'Hey' or 'Yo'", " ".join(result["policy_directives"]))
+
+    def test_low_confidence_fallback_includes_factual_grounding_in_prompt(self) -> None:
+        result = self._resolve(confidence="low")
+        directives_text = " ".join(result["policy_directives"]).lower()
+        self.assertIn("tier 1 factual grounding", directives_text)
+        self.assertIn("key=value", directives_text)
+        self.assertIn("never invent timelines", directives_text)
+
+        drafter = QwenDrafter.__new__(QwenDrafter)
+        profile = UserStyleProfile(
+            profile_id="p-grounding",
+            created_at=datetime.now(timezone.utc),
+            deterministic_stylometry=StylometryMetrics(exact_signoff="Best,\nAlex"),
+            global_style_card=GlobalStyleCard(
+                formality="semi-formal",
+                tone="clear",
+                directness="balanced",
+                vocabulary_level="standard-professional",
+                sentence_structure="short & punchy",
+                formatting_preferences=[],
+                characteristic_phrases=["Ship date doesn't move"],
+                source="heuristic",
+                model="heuristic",
+                sampled_email_count=0,
+            ),
+            corpus_statistics=CorpusStatistics(total_sent_emails=0, clean_emails_retained=0),
+            global_learned_rules=["No emojis, no exclamation marks"],
+        )
+        system_prompt = drafter._build_system_prompt(
+            profile=profile,
+            examples=[],
+            to_recipients=["sam.park@vertex.ai"],
+            cc_recipients=["james.wilson@quantumventures.vc"],
+            bcc_recipients=[],
+            first_name="Sam",
+            context=result,
+            author_display_name="Alex Chen",
+        )
+        lower_prompt = system_prompt.lower()
+        self.assertIn("tier 1 factual grounding", lower_prompt)
+        self.assertIn("key=value", lower_prompt)
+        self.assertIn("never invent timelines", lower_prompt)
+        self.assertIn("never let characteristic style phrases displace requested facts", lower_prompt)
+        self.assertIn("do not drop requested facts", lower_prompt)
 
 
 if __name__ == "__main__":

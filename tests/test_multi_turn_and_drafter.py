@@ -200,6 +200,43 @@ class DrafterPostProcessingTests(unittest.TestCase):
         self.assertEqual(result.count("Regards,\nChirag Prasad"), 1)
         self.assertNotIn("Best regards", result)
 
+    def test_collapses_consecutive_different_signoff_blocks(self) -> None:
+        draft = (
+            "Hey Elena,\n\n"
+            "The revised hero section looks sharp.\n\n"
+            "Talk soon,\nAlex\n\n"
+            "Best,\nAlex"
+        )
+        result = self.drafter._post_process_draft(
+            draft, self.profile, signoff="Talk soon,\nAlex"
+        )
+        self.assertEqual(result.count("Talk soon,\nAlex"), 1)
+        self.assertNotIn("Best,\nAlex", result)
+        self.assertTrue(result.endswith("Talk soon,\nAlex"))
+
+    def test_collapses_double_signoff_to_global_when_resolved(self) -> None:
+        draft = "Hi Sam,\n\nRollout is confirmed.\n\nTalk soon,\nAlex\n\nBest,\nAlex"
+        result = self.drafter._post_process_draft(
+            draft, self.profile, signoff="Best,\nAlex"
+        )
+        self.assertEqual(result.count("Best,\nAlex"), 1)
+        self.assertNotIn("Talk soon", result)
+        self.assertTrue(result.endswith("Best,\nAlex"))
+
+    def test_preserves_body_thanks_sentence_while_collapsing_closing(self) -> None:
+        draft = (
+            "Hi Sam,\n\n"
+            "Thanks for sending the logs.\n\n"
+            "Sincerely,\nAlex Chen\n\n"
+            "Best,\nAlex"
+        )
+        result = self.drafter._post_process_draft(
+            draft, self.profile, signoff="Sincerely,\nAlex Chen"
+        )
+        self.assertIn("Thanks for sending the logs.", result)
+        self.assertEqual(result.count("Sincerely,\nAlex Chen"), 1)
+        self.assertNotIn("Best,\nAlex", result)
+
     def test_resolves_first_name_in_greeting(self) -> None:
         # This tests the _resolve_first_name method
         first_name = self.drafter._resolve_first_name("jatin.mehta@expano.in", {})

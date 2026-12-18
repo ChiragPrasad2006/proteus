@@ -30,11 +30,28 @@ class QwenDrafter:
 
     SYSTEM_PROMPT_TEMPLATE = """You are a personalized email writer. Adopt the persona and style profile provided in the prompt, write concise, high-impact emails, and avoid corporate AI clichés (such as 'I hope this email finds you well', 'delve', 'tapestry', 'furthermore').
 
+Tier 1 factual grounding (highest priority): include EVERY concrete fact, metric, date, entity name, and exact KEY=VALUE or identifier from the user's request and incoming context verbatim (keep KEY=VALUE tokens intact; never rewrite them as prose). Never invent timelines, deadlines, commitments, or constraints not present in the request, and never let characteristic style phrases displace requested facts.
+
 Write plain-text human emails ONLY. Never use Markdown formatting (**bold**, *italics*, ### headings, code blocks).
 
 Write flowing, conversational paragraphs the way a person would actually type the email. NEVER write report, ticket, or memo headings and NEVER write field labels such as "Project Deadline", "Severity Score", "SLA allowed hours", "Request", "Confirmation", "Outstanding Issues", "Action Items", "Summary", "Priority", "Status" or "Next Steps". Put that information into ordinary sentences instead.
 
 Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NEVER copy facts, metrics, severity scores, SLA hours, or unrelated details from reference emails or templates."""
+
+    _CLOSING_PHRASE_PATTERN = (
+        r"(?:kind\s+regards|warm\s+regards|best\s+regards|all\s+the\s+best|"
+        r"many\s+thanks|thanks\s+again|thank\s+you|talk\s+soon|take\s+care|"
+        r"best\s+wishes|yours\s+sincerely|yours\s+truly|with\s+gratitude|"
+        r"regards|best|thanks|cheers|sincerely|respectfully|warmly|cordially)"
+    )
+    _STANDALONE_CLOSING_RE = re.compile(
+        rf"^\s*{_CLOSING_PHRASE_PATTERN}\s*[,!]?\s*$",
+        re.IGNORECASE,
+    )
+    _INLINE_CLOSING_RE = re.compile(
+        rf"^\s*{_CLOSING_PHRASE_PATTERN}\s*(?:,|-|—)\s*(?P<name>[A-Za-z][A-Za-z\s.'-]{{0,39}})$",
+        re.IGNORECASE,
+    )
 
     #: Report/ticket labels that must never survive as headings in a drafted email.
     REPORT_HEADING_LABELS = {
@@ -122,7 +139,11 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         
         return ""
 
-    def _format_style_profile(self, profile: UserStyleProfile) -> str:
+    def _format_style_profile(
+        self,
+        profile: UserStyleProfile,
+        context: dict[str, Any] | None = None,
+    ) -> str:
         """Format the user's style profile for the system prompt."""
         det = profile.deterministic_stylometry
         gsc = profile.global_style_card
@@ -140,15 +161,21 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         if gsc.characteristic_phrases:
             parts.append("Characteristic Phrases: " + ", ".join(gsc.characteristic_phrases))
 
-        if det.exact_signoff:
-            parts.append(f"Exact Sign-off: {det.exact_signoff}")
+        resolved_signoff = str((context or {}).get("signoff") or "").strip()
+        effective_signoff = resolved_signoff or det.exact_signoff
+        if effective_signoff:
+            parts.append(f"Exact Sign-off: {effective_signoff}")
         if det.top_greetings:
             top_greeting = det.top_greetings[0].pattern
             parts.append(f"Primary Greeting: {top_greeting}")
 
-        # Global learned rules
-        if profile.global_learned_rules:
-            parts.append("Global Learned Rules: " + "; ".join(profile.global_learned_rules))
+        # Global learned rules (omit rules suppressed by deterministic policy)
+        suppressed = {str(r).strip() for r in ((context or {}).get("suppressed_rules") or [])}
+        active_global_rules = [
+            rule for rule in profile.global_learned_rules if str(rule).strip() not in suppressed
+        ]
+        if active_global_rules:
+            parts.append("Global Learned Rules: " + "; ".join(active_global_rules))
 
         return "\n".join(parts)
 
@@ -325,7 +352,9 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         if context.get("cold_start_fallback"):
             lines.append(
                 "Cold-start fallback: use the formal global style card and a clean "
-                "professional baseline. Do NOT imitate casual 1:1 examples."
+                "professional baseline. Do NOT imitate casual 1:1 examples, and do NOT "
+                "drop requested facts/metrics/KEY=VALUE tokens, invent timelines or "
+                "commitments, or let style catchphrases displace requested facts."
             )
         return "\n".join(lines)
 
@@ -342,7 +371,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         author_display_name: str | None = None,
     ) -> str:
         """Build the complete system prompt with style profile, audience topology, and reference examples."""
-        style_text = self._format_style_profile(profile)
+        style_text = self._format_style_profile(profile, context=context)
 
         # Build recipient profiles dict for audience topology
         if recipient_profiles is None:
@@ -509,6 +538,64 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
         lines[first_index] = replacement
         return "\n".join(lines)
 
+    @classmethod
+    def _is_closing_line(cls, line: str, custom_first_line: str = "") -> bool:
+        stripped = line.strip()
+        if not stripped:
+            return False
+        if custom_first_line and stripped.rstrip(",!.:").lower() == custom_first_line.rstrip(",!.:").lower():
+            return True
+        if cls._STANDALONE_CLOSING_RE.match(stripped):
+            return True
+        inline = cls._INLINE_CLOSING_RE.match(stripped)
+        if inline:
+            name = inline.group("name").strip()
+            words = name.split()
+            if 1 <= len(words) <= 4 and (
+                not name.endswith(".") or bool(re.search(r"\b(?:[A-Za-z]|Jr|Sr)\.$", name))
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _is_signoff_name_line(cls, line: str, custom_first_line: str = "") -> bool:
+        stripped = line.strip()
+        if not stripped or len(stripped) > 40 or len(stripped.split()) > 4:
+            return False
+        if cls._is_closing_line(stripped, custom_first_line):
+            return False
+        if not re.match(r"^[A-Za-z][A-Za-z\s.'-]+$", stripped):
+            return False
+        if stripped.endswith(("!", "?")):
+            return False
+        if stripped.endswith(".") and not re.search(r"\b(?:[A-Za-z]|Jr|Sr)\.$", stripped):
+            return False
+        return True
+
+    @classmethod
+    def _strip_trailing_signoff_blocks(cls, lines: list[str], exact_signoff: str = "") -> list[str]:
+        """Peel consecutive trailing closing/sign-off blocks from the end of a draft."""
+        out = list(lines)
+        custom_first = exact_signoff.splitlines()[0].strip() if exact_signoff.strip() else ""
+        while out:
+            while out and not out[-1].strip():
+                out.pop()
+            if not out:
+                break
+            last = out[-1].strip()
+            if cls._is_closing_line(last, custom_first):
+                out.pop()
+                continue
+            if cls._is_signoff_name_line(last, custom_first):
+                prev_idx = len(out) - 2
+                if prev_idx >= 0 and not out[prev_idx].strip():
+                    prev_idx -= 1
+                if prev_idx >= 0 and cls._is_closing_line(out[prev_idx], custom_first):
+                    del out[prev_idx:]
+                    continue
+            break
+        return out
+
     def _post_process_draft(
         self,
         draft: str,
@@ -559,51 +646,22 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             draft, greeting, sender_first_name, recipient_first_name
         )
 
-        # Deduplicate sign-off. A deterministic context sign-off outranks the
-        # corpus-derived one so group/broadcast mail never gets a 1:1 sign-off.
+        # Deduplicate/collapse consecutive sign-off blocks at the end. A deterministic
+        # context sign-off outranks the corpus-derived one so group/broadcast mail
+        # never gets a 1:1 sign-off.
         exact_signoff = (signoff or "").strip() or profile.deterministic_stylometry.exact_signoff
+        lines = self._strip_trailing_signoff_blocks(
+            draft.rstrip().splitlines(), exact_signoff=exact_signoff or ""
+        )
+        draft_wo_trailing = "\n".join(lines).rstrip()
         if exact_signoff:
-            lines = draft.rstrip().splitlines()
-            # Remove any existing closing phrases at the end (check last few lines as a block)
-            closing_phrases = ("regards", "best", "thanks", "cheers", "sincerely", "respectfully", "kind regards", "warm regards")
-            
-            # Keep removing trailing lines that look like closing phrases or names following them
-            # We need to check from the end backwards for sign-off blocks
-            i = len(lines) - 1
-            while i >= 0:
-                line = lines[i].strip().lower()
-                if any(line.startswith(s) for s in closing_phrases):
-                    # Found a closing phrase - remove this line and potentially the next one (name)
-                    lines.pop(i)
-                    # After removing closing phrase, check if the new last line (which was the next line)
-                    # looks like a name - if so, remove it too
-                    if i < len(lines):
-                        next_line = lines[i].strip()
-                        if next_line and not any(next_line.lower().startswith(s) for s in closing_phrases):
-                            # Heuristic: if it's short and looks like a name, remove it
-                            if len(next_line) <= 40 and re.match(r"^[A-Za-z\s\.\-']+$", next_line):
-                                lines.pop(i)
-                    i -= 1  # Continue checking earlier lines
-                else:
-                    i -= 1
-            
-            # Now check if the exact_signoff is already present at the end (as a block)
-            draft_wo_trailing = "\n".join(lines).rstrip()
-            if not draft_wo_trailing.endswith(exact_signoff.rstrip()):
-                draft = draft_wo_trailing + "\n\n" + exact_signoff
-            else:
-                draft = draft_wo_trailing
+            draft = (
+                draft_wo_trailing + "\n\n" + exact_signoff
+                if draft_wo_trailing
+                else exact_signoff
+            )
         else:
-            # No exact_signoff defined, just remove trailing closing phrases
-            lines = draft.rstrip().splitlines()
-            closing_phrases = ("regards", "best", "thanks", "cheers", "sincerely", "respectfully", "kind regards", "warm regards")
-            while lines and lines[-1].strip():
-                last = lines[-1].strip().lower()
-                if any(last.startswith(s) for s in closing_phrases):
-                    lines.pop()
-                else:
-                    break
-            draft = "\n".join(lines).rstrip()
+            draft = draft_wo_trailing
 
         # Collapse multiple consecutive blank lines to at most 2
         draft = re.sub(r"\n{3,}", "\n\n", draft)

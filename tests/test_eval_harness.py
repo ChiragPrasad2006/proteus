@@ -284,6 +284,34 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(coverage, 1.0)
         self.assertEqual(len(found), 4)
 
+    def test_compute_factual_coverage_normalizes_spelled_out_cardinal_numbers(self):
+        draft = (
+            "The integration window is six weeks, the test suite has forty-two automated checks, "
+            "and the penalty is capped at four percent over a three-month rollout with "
+            "eleven qualified opportunities."
+        )
+        facts = [
+            "6 weeks",
+            "42 automated checks",
+            "4 percent",
+            "11 qualified opportunities",
+            "3-month",
+        ]
+        coverage, found, missing = compute_factual_coverage(draft, facts)
+        self.assertEqual(coverage, 1.0, f"Missing: {missing}")
+        self.assertEqual(len(found), 5)
+
+    def test_compute_factual_coverage_preserves_key_value_and_non_numeric_strictness(self):
+        draft = (
+            "Use OLLAMA_NUM_PARALLEL set to 1. "
+            "We reviewed several items and zero regressions were found."
+        )
+        facts = ["OLLAMA_NUM_PARALLEL=1", "0 regressions", "Model v3"]
+        coverage, found, missing = compute_factual_coverage(draft, facts)
+        self.assertEqual(found, ["0 regressions"])
+        self.assertEqual(missing, ["OLLAMA_NUM_PARALLEL=1", "Model v3"])
+        self.assertAlmostEqual(coverage, 1 / 3)
+
     def test_compute_voice_adherence(self):
         draft = "Hi Sam,\n\nFriday deploy is on track for tomorrow.\n\nBest,\nAlex"
         context = {
@@ -365,6 +393,50 @@ class TestDryRunAndControls(unittest.TestCase):
                 self.assertEqual(payload["options"]["num_predict"], CONTROL_NUM_PREDICT)
                 user_prompts.add(payload["messages"][1]["content"])
             self.assertEqual(len(user_prompts), 1, "All 3 arms must receive identical user_prompt")
+        finally:
+            del vector_store, store
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_live_mode_llama_cpp_experimental_controls(self):
+        """Mock llama-server /v1/chat/completions calls to verify identical controls."""
+        runner = BaselineRunner(
+            seed_corpus_path=REPO_ROOT / "eval" / "seed_corpus.json",
+            scenarios_path=REPO_ROOT / "eval" / "scenarios.json",
+            mode="live",
+            backend="llama-cpp",
+            llama_url="http://127.0.0.1:8080",
+        )
+        temp_dir, settings, store, embedder, vector_store = runner._setup_temp_environment()
+        captured_urls = []
+        captured_payloads = []
+
+        def fake_post(url, json=None, timeout=None):
+            captured_urls.append(url)
+            captured_payloads.append(json)
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {
+                "choices": [{"message": {"content": "Hi Sam,\n\nFriday deploy is on track.\n\nBest,\nAlex"}}]
+            }
+            return resp
+
+        try:
+            from backend.generation.drafter import QwenDrafter
+
+            drafter = QwenDrafter(settings)
+            scenario = runner.scenarios[0]
+            with patch("eval.runner.httpx.post", side_effect=fake_post):
+                runner._run_baseline_a(scenario, settings, drafter)
+                runner._run_baseline_b(scenario, settings, drafter)
+                runner._run_proteus(scenario, settings, store, embedder, vector_store, drafter)
+
+            self.assertEqual(captured_urls, ["http://127.0.0.1:8080/v1/chat/completions"] * 3)
+            for payload in captured_payloads:
+                self.assertEqual(payload["model"], CONTROL_MODEL)
+                self.assertEqual(payload["temperature"], CONTROL_TEMPERATURE)
+                self.assertEqual(payload["seed"], CONTROL_SEED)
+                self.assertEqual(payload["max_tokens"], CONTROL_NUM_PREDICT)
+                self.assertEqual(payload["chat_template_kwargs"]["enable_thinking"], CONTROL_THINK)
         finally:
             del vector_store, store
             shutil.rmtree(temp_dir, ignore_errors=True)

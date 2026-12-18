@@ -10,7 +10,10 @@ without a running Ollama server.
 
 from __future__ import annotations
 
+import math
 import re
+from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from backend.generation.confidence import assess_personalization_confidence
@@ -25,6 +28,26 @@ _CASUAL_RULE_RE = re.compile(
     r"\b(casual|informal|slang|emoji|emojis|bro|hey|yo|lol|banter|joke|jokes|"
     r"laid[- ]back|first[- ]name only|use their name|short greeting)\b",
     re.IGNORECASE,
+)
+_CASUAL_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never(?:\s+use)?|avoid(?:\s+using)?|don['’]t(?:\s+use)?|"
+    r"do\s+not(?:\s+use)?|without)\b",
+    re.IGNORECASE,
+)
+_CASUAL_REINSTATEMENT_RE = re.compile(
+    r"\b(?:but|however|use|keep|be|write|sound|allow|welcome|fine|ok|okay)\b",
+    re.IGNORECASE,
+)
+_GLOBAL_SIGNOFF_RULE_RE = re.compile(
+    r"\b(?:sign[- ]?off|close\s+with|end\s+(?:every\s+|all\s+)?emails?\s+with)\b",
+    re.IGNORECASE,
+)
+_TIER1_FACTUAL_GROUNDING_RULE = (
+    "Tier 1 factual grounding (highest priority): preserve every concrete fact, "
+    "metric, date, entity name, and exact KEY=VALUE or identifier from the user "
+    "instruction and incoming context verbatim; never invent timelines, "
+    "commitments, or constraints, and never let style catchphrases displace "
+    "requested facts."
 )
 # Rules that license private, 1:1-only shorthand. Such a phrase is intelligible
 # only to the original recipient, so it must never travel to a shared audience.
@@ -110,7 +133,86 @@ def _recipient_first_name(profile: dict[str, Any], email: str) -> str:
 
 
 def _is_casual_rule(rule: str) -> bool:
-    return bool(_CASUAL_RULE_RE.search(rule or ""))
+    """Return True when a rule licenses casual 1:1 phrasing (not when negating it)."""
+    text = rule or ""
+    for match in _CASUAL_RULE_RE.finditer(text):
+        prefix = text[: match.start()]
+        clause = re.split(r"(?:[.;!?\n—]|\s+-\s+|:\s+)", prefix)[-1]
+        neg_matches = list(_CASUAL_NEGATION_RE.finditer(clause))
+        if not neg_matches:
+            return True
+        after_neg = clause[neg_matches[-1].end() :]
+        if _CASUAL_REINSTATEMENT_RE.search(after_neg):
+            return True
+    return False
+
+
+def _is_signoff_rule(rule: str) -> bool:
+    """Return True when a global learned rule prescribes a default sign-off."""
+    return bool(_GLOBAL_SIGNOFF_RULE_RE.search(rule or ""))
+
+
+def _example_epoch(example: dict[str, Any]) -> float | None:
+    epoch_val = example.get("timestamp_epoch")
+    if epoch_val is not None:
+        try:
+            ep = float(epoch_val)
+            if ep > 0:
+                return ep
+        except (TypeError, ValueError):
+            pass
+    ts_str = str(example.get("timestamp") or "").strip()
+    if ts_str:
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    return None
+
+
+def _infer_recipient_signoff(
+    retrieved_emails: list[dict] | None,
+    primary_recipient: str,
+    account_id: str,
+) -> str:
+    """Infer a recipient's established 1:1 sign-off from recency-weighted examples."""
+    norm_primary = _norm_email(primary_recipient)
+    if not norm_primary:
+        return ""
+    candidates: list[tuple[str, float | None]] = []
+    for raw_example in retrieved_emails or []:
+        ex = _as_dict(raw_example)
+        if not _same_account(ex, account_id):
+            continue
+        if _example_audience(ex) != AUDIENCE_1ON1:
+            continue
+        if _norm_email(ex.get("recipient_email", "")) != norm_primary:
+            continue
+        ex_signoff = str(ex.get("signoff") or "").strip()
+        if not ex_signoff:
+            continue
+        candidates.append((ex_signoff, _example_epoch(ex)))
+    if not candidates:
+        return ""
+    epochs = [ep for _, ep in candidates if ep is not None]
+    max_epoch = max(epochs) if epochs else None
+    scores: dict[str, float] = defaultdict(float)
+    canonical: dict[str, str] = {}
+    decay_lambda = math.log(2.0) / 90.0
+    for ex_signoff, ep in candidates:
+        key = re.sub(r"\s+", " ", ex_signoff.strip().lower())
+        canonical.setdefault(key, ex_signoff)
+        if max_epoch is not None and ep is not None:
+            delta_days = max(0.0, (max_epoch - ep) / 86400.0)
+            weight = math.exp(-decay_lambda * delta_days)
+        else:
+            weight = 1.0
+        scores[key] += weight
+    best_key = max(scores, key=lambda k: scores[k])
+    return canonical[best_key]
 
 
 def _is_private_shorthand_rule(rule: str) -> bool:
@@ -219,7 +321,9 @@ def resolve_draft_context(
     global_rules_used: list[str] = []
     policy_directives: list[str] = []
 
-    # --- Tier 1: explicit current instruction ------------------------------
+    # --- Tier 1: explicit current instruction & factual grounding ----------
+    applied_rules.append(_TIER1_FACTUAL_GROUNDING_RULE)
+    policy_directives.append(_TIER1_FACTUAL_GROUNDING_RULE)
     applied_rules.extend(tier1_directives)
     policy_directives.extend(tier1_directives)
 
@@ -242,6 +346,7 @@ def resolve_draft_context(
     conf_level = confidence["level"]
 
     # --- Tier 2: audience & communication policy ---------------------------
+    recipient_signoff = ""
     if audience == AUDIENCE_1ON1:
         greeting = str(raw_recipient.get("preferred_greeting") or "").strip()
         if not greeting:
@@ -253,11 +358,15 @@ def resolve_draft_context(
                 else (f"Hi {first_name}," if first_name else "Hi,")
             )
         greeting = re.sub(r"\s+", " ", greeting).strip()
-        signoff = (
-            str(raw_recipient.get("preferred_signoff") or raw_recipient.get("signoff") or "").strip()
-            or global_signoff
-            or "Best"
+        explicit_signoff = str(
+            raw_recipient.get("preferred_signoff") or raw_recipient.get("signoff") or ""
+        ).strip()
+        recipient_signoff = explicit_signoff or (
+            _infer_recipient_signoff(retrieved_emails, primary, account_id)
+            if conf_level != "low"
+            else ""
         )
+        signoff = recipient_signoff or global_signoff or "Best"
         try:
             target_length = float(
                 raw_recipient.get("target_sentence_length")
@@ -326,6 +435,7 @@ def resolve_draft_context(
         # Fall back to clean professional baseline greeting/sign-off
         greeting = f"Hi {first_name}," if first_name else "Hello,"
         signoff = global_signoff or "Best regards"
+        recipient_signoff = ""
 
     # --- Tier 3: recipient rules, filtered against Tier 1/2 & confidence ---
     #
@@ -378,8 +488,26 @@ def resolve_draft_context(
             applied_rules.append(f"Recipient rule for {primary or 'primary recipient'}: {rule}")
 
     # --- Tier 4: global rules and style card -------------------------------
+    recipient_signoff_override = (
+        bool(recipient_signoff)
+        and audience == AUDIENCE_1ON1
+        and conf_level != "low"
+        and recipient_signoff.strip().lower() != global_signoff.strip().lower()
+    )
     for rule in global_rules:
-        if _is_casual_rule(rule) and (tier1_register == "formal" or audience != AUDIENCE_1ON1):
+        if (
+            recipient_signoff_override
+            and _is_signoff_rule(rule)
+            and recipient_signoff.strip().lower() not in rule.lower()
+        ):
+            suppressed_rules.append(rule)
+            suppressed_rules_detail.append({
+                "rule": rule,
+                "reason": "Overridden by recipient-specific sign-off",
+            })
+            if not silent_suppression:
+                policy_directives.append(f"Suppressed conflicting global rule: {rule}")
+        elif _is_casual_rule(rule) and (tier1_register == "formal" or audience != AUDIENCE_1ON1):
             suppressed_rules.append(rule)
             if tier1_register == "formal":
                 reason = "Casual global rule suppressed because your current instruction requested a formal tone."

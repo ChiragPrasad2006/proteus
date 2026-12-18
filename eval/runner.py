@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -49,11 +50,13 @@ from backend.schemas import (
 from backend.storage import ProfileStore
 
 # Strict experimental controls shared across all 3 arms in live mode.
-CONTROL_MODEL = "qwen3:8b"
+CONTROL_MODEL = "qwen3.5:9b"
 CONTROL_TEMPERATURE = 0.2
 CONTROL_SEED = 42
 CONTROL_NUM_PREDICT = 512
 CONTROL_THINK = False
+DEFAULT_LLAMA_URL = os.getenv("LLAMA_SERVER_URL", "http://127.0.0.1:8080")
+DEFAULT_BACKEND = os.getenv("EVAL_BACKEND", "ollama")
 
 
 @dataclass
@@ -140,6 +143,13 @@ def _extract_user_task_and_context(user_prompt: str) -> tuple[str, str]:
     return task, incoming
 
 
+def _clean_llm_content(content: str) -> str:
+    """Strip any stray thinking blocks from a model completion."""
+    cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"thinking.*?\*/", "", cleaned, flags=re.DOTALL).strip()
+    return cleaned
+
+
 def _call_ollama_controlled(
     system_prompt: str,
     user_prompt: str,
@@ -169,12 +179,43 @@ def _call_ollama_controlled(
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Ollama request failed at {endpoint}: {exc}") from exc
 
-    content = response.json().get("message", {}).get("content", "")
-    # Clean stray thinking blocks if emitted by older Ollama builds.
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-    content = re.sub(r"thinking.*?\*/", "", content, flags=re.DOTALL).strip()
+    content = _clean_llm_content(response.json().get("message", {}).get("content", ""))
     if not content:
         raise RuntimeError("Ollama returned empty response")
+    return content
+
+
+def _call_llama_cpp_controlled(
+    system_prompt: str,
+    user_prompt: str,
+    llama_url: str = DEFAULT_LLAMA_URL,
+    model_name: str = CONTROL_MODEL,
+) -> str:
+    """Call local llama.cpp llama-server /v1/chat/completions with identical controlled params."""
+    endpoint = f"{llama_url.rstrip('/')}/v1/chat/completions"
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": CONTROL_TEMPERATURE,
+        "seed": CONTROL_SEED,
+        "max_tokens": CONTROL_NUM_PREDICT,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": CONTROL_THINK},
+    }
+    try:
+        response = httpx.post(endpoint, json=payload, timeout=120.0)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"llama-server request failed at {endpoint}: {exc}") from exc
+
+    choices = response.json().get("choices") or []
+    raw_content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+    content = _clean_llm_content(raw_content)
+    if not content:
+        raise RuntimeError("llama-server returned empty response")
     return content
 
 
@@ -252,12 +293,16 @@ class BaselineRunner:
         mode: str = "dry-run",
         output_path: Path | None = None,
         resume: bool = False,
+        backend: str = DEFAULT_BACKEND,
+        llama_url: str = DEFAULT_LLAMA_URL,
     ):
         self.seed_corpus_path = seed_corpus_path
         self.scenarios_path = scenarios_path
         self.mode = mode
         self.output_path = output_path or Path("eval/results/run_latest.json")
         self.resume = resume
+        self.backend = backend
+        self.llama_url = llama_url
 
         self.seed_corpus = json.loads(seed_corpus_path.read_text(encoding="utf-8"))
         self.scenarios = [
@@ -294,6 +339,7 @@ class BaselineRunner:
             "started_at": self.started_at,
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "mode": self.mode,
+            "backend": self.backend,
             "model": CONTROL_MODEL,
             "controls": {
                 "think": CONTROL_THINK,
@@ -435,6 +481,12 @@ class BaselineRunner:
             local = local.split(sep)[0]
         return local.capitalize() if local.isalpha() and 2 <= len(local) <= 20 else ""
 
+    def _call_live_llm(self, system_prompt: str, user_prompt: str, settings: Settings) -> str:
+        """Route live completions to either llama.cpp llama-server or Ollama."""
+        if self.backend == "llama-cpp":
+            return _call_llama_cpp_controlled(system_prompt, user_prompt, llama_url=self.llama_url)
+        return _call_ollama_controlled(system_prompt, user_prompt, settings)
+
     def _run_baseline_a(
         self,
         scenario: Scenario,
@@ -455,7 +507,7 @@ class BaselineRunner:
         if self.mode == "dry-run" and mock_llm:
             draft = mock_llm.generate(system_prompt, user_prompt)
         else:
-            draft = _call_ollama_controlled(system_prompt, user_prompt, settings)
+            draft = self._call_live_llm(system_prompt, user_prompt, settings)
 
         latency = (time.perf_counter() - start) * 1000
         return DraftResult(
@@ -527,7 +579,7 @@ class BaselineRunner:
         if self.mode == "dry-run" and mock_llm:
             draft = mock_llm.generate(system_prompt, user_prompt)
         else:
-            draft = _call_ollama_controlled(system_prompt, user_prompt, settings)
+            draft = self._call_live_llm(system_prompt, user_prompt, settings)
 
         latency = (time.perf_counter() - start) * 1000
         return DraftResult(
@@ -613,7 +665,7 @@ class BaselineRunner:
         if self.mode == "dry-run" and mock_llm:
             raw_draft = mock_llm.generate(system_prompt, user_prompt)
         else:
-            raw_draft = _call_ollama_controlled(system_prompt, user_prompt, settings)
+            raw_draft = self._call_live_llm(system_prompt, user_prompt, settings)
 
         draft = drafter._post_process_draft(
             drafter._repair_json(raw_draft),
@@ -725,6 +777,17 @@ def main() -> None:
         default=Path("eval/scenarios.json"),
         help="Scenarios JSON path",
     )
+    parser.add_argument(
+        "--backend",
+        choices=["ollama", "llama-cpp"],
+        default=DEFAULT_BACKEND,
+        help="Live inference backend: ollama (/api/chat) or llama-cpp (llama-server /v1/chat/completions)",
+    )
+    parser.add_argument(
+        "--llama-url",
+        default=DEFAULT_LLAMA_URL,
+        help="Base URL for llama.cpp llama-server when --backend llama-cpp is used",
+    )
     args = parser.parse_args()
 
     runner = BaselineRunner(
@@ -733,9 +796,11 @@ def main() -> None:
         mode=args.mode,
         output_path=args.output,
         resume=args.resume,
+        backend=args.backend,
+        llama_url=args.llama_url,
     )
 
-    print(f"Starting run {runner.run_id} in {args.mode} mode (model={CONTROL_MODEL})")
+    print(f"Starting run {runner.run_id} in {args.mode} mode (backend={args.backend}, model={CONTROL_MODEL})")
     print(f"Scenarios: {len(runner.scenarios)}")
     print(f"Output: {args.output}")
 

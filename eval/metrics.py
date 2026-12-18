@@ -22,6 +22,73 @@ _CLOSING_LINE_RE = re.compile(
 )
 _WORD_CHAR_PATTERN_RE = re.compile(r"^[A-Za-z0-9\s'.,!?-]+$")
 
+_ONES_WORDS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+}
+_UNIT_WORDS = {k: v for k, v in _ONES_WORDS.items() if v > 0}
+_TEEN_WORDS = {
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_TENS_WORDS = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_SINGLE_CARDINAL_WORDS = {**_ONES_WORDS, **_TEEN_WORDS}
+_CARDINAL_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_=])"
+    r"(?:"
+    r"(?P<tens>twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?:[- ](?P<unit>one|two|three|four|five|six|seven|eight|nine))?"
+    r"|"
+    r"(?P<single>zero|one|two|three|four|five|six|seven|eight|nine|"
+    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)"
+    r")"
+    r"(?![A-Za-z0-9_=])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_cardinal_numbers(text: str) -> str:
+    """Normalize spelled-out cardinal numbers (zero..ninety-nine) to digits.
+
+    Leaves underscores and KEY=VALUE literals untouched so technical tokens stay exact.
+    """
+    def _replace(match: re.Match[str]) -> str:
+        tens = match.group("tens")
+        if tens:
+            value = _TENS_WORDS[tens.lower()]
+            unit = match.group("unit")
+            if unit:
+                value += _UNIT_WORDS[unit.lower()]
+            return str(value)
+        return str(_SINGLE_CARDINAL_WORDS[match.group("single").lower()])
+
+    return _CARDINAL_NUMBER_RE.sub(_replace, text)
+
 
 @dataclass
 class MetricResult:
@@ -136,6 +203,7 @@ def count_leakage_violations(
 def compute_factual_coverage(draft: str, required_facts: list[str]) -> tuple[float, list[str], list[str]]:
     """Compute fraction of required facts present in draft."""
     draft_lower = draft.lower()
+    norm_draft = _normalize_cardinal_numbers(draft_lower)
     found: list[str] = []
     missing: list[str] = []
 
@@ -146,9 +214,13 @@ def compute_factual_coverage(draft: str, required_facts: list[str]) -> tuple[flo
         if fact_lower in draft_lower:
             found.append(fact)
             continue
-        fact_words = [w for w in re.split(r"\s+", fact_lower) if w]
+        norm_fact = _normalize_cardinal_numbers(fact_lower)
+        if norm_fact in norm_draft:
+            found.append(fact)
+            continue
+        fact_words = [w for w in re.split(r"\s+", norm_fact) if w]
         if len(fact_words) > 1 and all(
-            re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", draft_lower) for w in fact_words
+            re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", norm_draft) for w in fact_words
         ):
             found.append(fact)
         else:
