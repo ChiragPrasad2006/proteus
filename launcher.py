@@ -507,8 +507,29 @@ def signal_handler(signum: int, frame) -> None:
     sys.exit(0)
 
 
+def _run_mcp_stdio(argv: list[str]) -> None:
+    """Hand control to the stdio MCP server without touching stdout."""
+    api_url: Optional[str] = None
+    for index, arg in enumerate(argv):
+        if arg == "--api-url" and index + 1 < len(argv):
+            api_url = argv[index + 1]
+        elif arg.startswith("--api-url="):
+            api_url = arg.split("=", 1)[1]
+    if api_url:
+        os.environ["PROTEUS_API_URL"] = api_url
+    # Imported lazily so normal launches never load the MCP SDK/httpx.
+    from mcp_server import proteus_mcp
+
+    proteus_mcp.main()
+
+
 def main() -> int:
     """Main entry point."""
+    if "--mcp" in sys.argv[1:]:
+        # stdio MCP mode: zero stdout output; no banner, backend, or browser.
+        _run_mcp_stdio(sys.argv[1:])
+        return 0
+
     # Register cleanup handlers
     atexit.register(cleanup)
     signal.signal(signal.SIGINT, signal_handler)

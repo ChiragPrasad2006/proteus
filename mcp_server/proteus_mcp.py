@@ -295,5 +295,10 @@ def proteus_send_draft(
     )
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Run the Proteus MCP server on stdio (stdout is the JSON-RPC stream)."""
     mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

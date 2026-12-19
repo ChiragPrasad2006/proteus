@@ -28,9 +28,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import threading
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -254,6 +256,75 @@ def _select_thread(threads: list[dict[str, Any]], query: str) -> tuple[dict[str,
         # Ambiguous: caller turns this into a 409 without leaking the threads.
         return None, len(tied)
     return best, len(scored)
+
+
+# --------------------------------------------------------------------------- #
+# Client configuration (read-only, zero secrets)
+# --------------------------------------------------------------------------- #
+def _find_skill_md() -> Path:
+    """Locate ``mcp_server/SKILL.md`` for source and frozen (PyInstaller) runs."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "mcp_server" / "SKILL.md")
+        candidates.append(exe_dir.parent / "mcp_server" / "SKILL.md")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "mcp_server" / "SKILL.md")
+    else:
+        candidates.append(Path(__file__).resolve().parents[1] / "mcp_server" / "SKILL.md")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return candidates[0]
+
+
+def build_mcp_client_config() -> dict[str, Any]:
+    """Build the read-only MCP host config (no emails, tokens, or secrets)."""
+    api_url = WORKSPACE_BASE_URL
+    frozen = bool(getattr(sys, "frozen", False))
+    repo_root = Path(__file__).resolve().parents[1]
+    dist_exe = repo_root / "dist" / "Proteus.exe"
+
+    exe_path: Path | None = None
+    if frozen:
+        exe_path = Path(sys.executable).resolve()
+    elif dist_exe.is_file():
+        exe_path = dist_exe.resolve()
+
+    if exe_path is not None:
+        command = str(exe_path)
+        args = ["--mcp"]
+        server_config: dict[str, Any] = {
+            "command": command,
+            "args": args,
+            "env": {"PROTEUS_API_URL": api_url},
+        }
+    else:
+        command = sys.executable
+        args = ["-m", "mcp_server.proteus_mcp"]
+        server_config = {
+            "command": command,
+            "args": args,
+            "env": {"PROTEUS_API_URL": api_url},
+            "cwd": str(repo_root),
+        }
+
+    mcp_config_json = json.dumps(
+        {"mcpServers": {"proteus": server_config}}, indent=2
+    )
+    skill_path = _find_skill_md()
+    skill_content = (
+        skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    )
+    return {
+        "command": command,
+        "args": args,
+        "env": {"PROTEUS_API_URL": api_url},
+        "mcp_config_json": mcp_config_json,
+        "skill_md_path": str(skill_path),
+        "skill_md_content": skill_content,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1068,6 +1139,7 @@ def create_mcp_router(
 
 __all__ = [
     "create_mcp_router",
+    "build_mcp_client_config",
     "_sanitize_explainability",
     "McpDraftResponse",
     "McpSendDraftRequest",

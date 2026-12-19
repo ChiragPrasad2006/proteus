@@ -65,7 +65,7 @@ from backend.generation import (
 )
 from backend.connectors.gmail_connector import GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE
 from backend.ingestion.initial_sync import start_initial_sync
-from backend.mcp_bridge import create_mcp_router
+from backend.mcp_bridge import build_mcp_client_config, create_mcp_router
 from backend.processing import clean_raw_email, compute_stylometry
 from backend.profiler import ProfilerUnavailable, QwenStyleProfiler
 from backend.retrieval import LanceDBVectorStore, LocalEmbedder
@@ -2254,6 +2254,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             entries=[McpAuditEntry(**row) for row in entries],
             count=len(entries),
         )
+
+    @app.get("/api/mcp/client-config")
+    def get_mcp_client_config() -> dict[str, Any]:
+        """Read-only MCP host configuration; requires no account and holds no secrets."""
+        return build_mcp_client_config()
 
     # --- Phase 2 Privacy-Enclave MCP bridge (gated send, Black Box) --------
     # Mounted after the shared pipeline and reply helpers so the MCP surface

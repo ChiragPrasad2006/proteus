@@ -377,3 +377,17 @@ export interface McpAuditEntry {
   recipient_count: number
   privacy_mode: 'standard' | 'black_box'
 }
+
+export interface McpAuditList {
+  entries: McpAuditEntry[]
+  count: number
+}
+
+export interface McpClientConfig {
+  command: string
+  args: string[]
+  env: Record<string, string>
+  mcp_config_json: string
+  skill_md_path: string
+  skill_md_content: string
+}

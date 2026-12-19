@@ -17,12 +17,7 @@ Write-Host "[2/4] Generating Proteus icon & wizard bitmaps..."
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[3/4] Building Proteus.exe with PyInstaller..."
-& $PyInstaller --clean --noconfirm --onefile `
-    --icon=assets/proteus.ico `
-    --version-file=assets/version_info.txt `
-    --distpath dist `
-    --name Proteus `
-    launcher.py
+& $PyInstaller --clean --noconfirm --distpath dist Proteus.spec
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Copy-Item -Force (Join-Path $Root "dist\Proteus.exe") (Join-Path $Root "Proteus.exe")

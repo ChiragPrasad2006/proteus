@@ -12,6 +12,9 @@ import type {
   InboxThreadDetail,
   InboxThreadSummary,
   InitialSyncStatus,
+  McpAuditEntry,
+  McpAuditList,
+  McpClientConfig,
   McpSendPolicy,
   McpSettings,
   OnboardingStatus,
@@ -649,5 +652,46 @@ export const api = {
       accountId,
     })
     return toMcpSettings(raw)
+  },
+
+  getMcpClientConfig: async (): Promise<McpClientConfig> => {
+    const raw = asRecord(await request<unknown>('/mcp/client-config'))
+    const env: Record<string, string> = {}
+    for (const [key, value] of Object.entries(asRecord(raw.env))) {
+      if (typeof value === 'string') env[key] = value
+    }
+    return {
+      command: asString(raw.command),
+      args: asStringArray(raw.args),
+      env,
+      mcp_config_json: asString(raw.mcp_config_json),
+      skill_md_path: asString(raw.skill_md_path),
+      skill_md_content: asString(raw.skill_md_content),
+    }
+  },
+
+  getMcpAudit: async (limit = 10, accountId?: string): Promise<McpAuditList> => {
+    const raw = asRecord(await request<unknown>(
+      `/mcp/audit?limit=${encodeURIComponent(limit)}`,
+      { accountId },
+    ))
+    const entries = Array.isArray(raw.entries)
+      ? raw.entries.map((value): McpAuditEntry => {
+        const item = asRecord(value)
+        return {
+          id: asNumber(item.id),
+          timestamp: asString(item.timestamp),
+          tool_name: asString(item.tool_name),
+          draft_id: asString(item.draft_id),
+          action: asString(item.action),
+          outcome: asString(item.outcome),
+          audience_type: (item.audience_type === 'group_cc' || item.audience_type === 'broadcast_bcc'
+            ? item.audience_type : '1on1_private') as McpAuditEntry['audience_type'],
+          recipient_count: asNumber(item.recipient_count),
+          privacy_mode: item.privacy_mode === 'black_box' ? 'black_box' : 'standard',
+        }
+      })
+      : []
+    return { entries, count: asNumber(raw.count, entries.length) }
   },
 }

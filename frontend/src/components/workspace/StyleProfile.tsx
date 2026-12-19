@@ -1,4 +1,4 @@
-import { Download, LoaderCircle, Pencil, RefreshCw, RotateCcw, X } from 'lucide-react'
+import { Check, ChevronDown, Copy, Download, LoaderCircle, Pencil, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Modal } from '@/components/ui/Modal'
 import { IconButton } from '@/components/ui/IconButton'
@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils'
 import { useActiveAccount, useAppStore } from '@/stores/useAppStore'
 import { toast } from '@/stores/useToastStore'
 import { useWorkspaceUI } from '@/stores/useWorkspaceUI'
-import type { AudienceMode, McpSendPolicy, McpSettings } from '@/types'
+import type { AudienceMode, McpAuditEntry, McpClientConfig, McpSendPolicy, McpSettings } from '@/types'
 
 const MCP_POLICIES: { value: McpSendPolicy; label: string; copy: string }[] = [
   { value: 'stage_only', label: 'Stage-Only', copy: 'Agents can stage and tweak drafts, but never send. You review and send from this workspace.' },
@@ -58,6 +58,29 @@ export function StyleProfile() {
   const [mcpSettings, setMcpSettings] = useState<McpSettings | null>(null)
   const [mcpLoadedFor, setMcpLoadedFor] = useState<string | null>(null)
   const [mcpSaving, setMcpSaving] = useState(false)
+  const [connectOpen, setConnectOpen] = useState(false)
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [clientConfig, setClientConfig] = useState<McpClientConfig | null>(null)
+  const [configLoading, setConfigLoading] = useState(false)
+  const [copiedConfig, setCopiedConfig] = useState(false)
+  const [copiedSkill, setCopiedSkill] = useState(false)
+  const [auditEntries, setAuditEntries] = useState<McpAuditEntry[]>([])
+  const [auditLoading, setAuditLoading] = useState(false)
+  const [auditError, setAuditError] = useState(false)
+  // Render-phase adjustment: reset loading state when the relevant panel opens.
+  const [configForOpen, setConfigForOpen] = useState(false)
+  if (open !== configForOpen) {
+    setConfigForOpen(open)
+    if (open) setConfigLoading(true)
+  }
+  const auditKey = open && accountId && activityOpen ? `${accountId}:${activityOpen}` : null
+  const [auditLoadedKey, setAuditLoadedKey] = useState<string | null>(null)
+  if (auditKey !== auditLoadedKey) {
+    setAuditLoadedKey(auditKey)
+    setAuditEntries([])
+    setAuditError(false)
+    setAuditLoading(Boolean(auditKey))
+  }
 
   useEffect(() => {
     if (!open) return
@@ -75,6 +98,28 @@ export function StyleProfile() {
       .catch(() => { if (!cancelled) { setMcpSettings(null); setMcpLoadedFor(accountId) } })
     return () => { cancelled = true }
   }, [open, accountId])
+
+  // Read-only MCP client config is global: load once per drawer open.
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    api.getMcpClientConfig()
+      .then((config) => { if (!cancelled) setClientConfig(config) })
+      .catch(() => { if (!cancelled) setClientConfig(null) })
+      .finally(() => { if (!cancelled) setConfigLoading(false) })
+    return () => { cancelled = true }
+  }, [open])
+
+  // Recent MCP activity is account-scoped: load when its panel is opened.
+  useEffect(() => {
+    if (!auditKey || !accountId) return
+    let cancelled = false
+    api.getMcpAudit(10, accountId)
+      .then((result) => { if (!cancelled) { setAuditEntries(result.entries); setAuditError(false) } })
+      .catch(() => { if (!cancelled) { setAuditEntries([]); setAuditError(true) } })
+      .finally(() => { if (!cancelled) setAuditLoading(false) })
+    return () => { cancelled = true }
+  }, [auditKey, accountId])
 
   // Per-recipient rules are server state: fetch them once per drawer open.
   useEffect(() => {
@@ -108,6 +153,40 @@ export function StyleProfile() {
       setMcpSaving(false)
     }
   }
+
+  const copyText = async (text: string, setFlag: (value: boolean) => void) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setFlag(true)
+      window.setTimeout(() => setFlag(false), 2000)
+      toast('Copied to clipboard.')
+    } catch {
+      toast('Could not copy to clipboard.', 'warning', 6000)
+    }
+  }
+
+  const downloadSkill = () => {
+    if (!clientConfig?.skill_md_content) return
+    const blob = new Blob([clientConfig.skill_md_content], { type: 'text/markdown' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = 'SKILL.md'
+    anchor.click()
+    URL.revokeObjectURL(url)
+    toast('SKILL.md downloaded.')
+  }
+
+  const formatAuditTime = (value: string) => {
+    const date = new Date(value)
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+  }
+
+  const outcomeTone = (outcome: string) => (
+    outcome === 'sent' || outcome === 'staged' || outcome === 'tweaked' || outcome === 'discarded'
+      ? 'border-foam-ink/40 text-foam-ink'
+      : 'border-ember-ink/40 text-ember-ink'
+  )
 
   const refreshProfile = async () => {
     if (!accountId) return
@@ -434,6 +513,105 @@ export function StyleProfile() {
                 >
                   <span className={cn('absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-pill transition-all', activeMcp?.black_box_mode ? 'left-[22px] bg-paper' : 'left-[3px] bg-ink/50')} aria-hidden />
                 </button>
+              </div>
+
+              {/* Connect External Agent (MCP) */}
+              <div className="mt-4 rounded-card border border-ink-hairline bg-white/30">
+                <button
+                  type="button"
+                  onClick={() => setConnectOpen((value) => !value)}
+                  aria-expanded={connectOpen}
+                  className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left text-[13px] font-medium"
+                >
+                  Connect External Agent (MCP)
+                  <ChevronDown className={cn('h-4 w-4 shrink-0 text-ink-muted transition-transform', connectOpen ? 'rotate-180' : '')} aria-hidden />
+                </button>
+                {connectOpen ? (
+                  <div className="space-y-3 border-t border-ink-hairline px-3 py-3">
+                    <ol className="list-decimal space-y-1 pl-4 text-[12px] leading-relaxed text-ink-muted">
+                      <li>Keep Proteus running locally.</li>
+                      <li>Paste the config into Antigravity, Codex, or Claude Desktop <span className="font-mono">mcp_config.json</span>.</li>
+                      <li>Drop <span className="font-mono">SKILL.md</span> into your agent&apos;s skills folder.</li>
+                    </ol>
+                    {configLoading ? (
+                      <p className="text-[12px] text-ink-muted">Loading MCP config…</p>
+                    ) : clientConfig ? (
+                      <>
+                        <div className="overflow-x-auto rounded-card border border-ink-hairline bg-paper p-2.5">
+                          <pre className="whitespace-pre font-mono text-[12px] leading-relaxed text-ink">{clientConfig.mcp_config_json}</pre>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void copyText(clientConfig.mcp_config_json, setCopiedConfig)}
+                            className="inline-flex items-center gap-1.5 rounded-pill border border-ink-hairline px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/50 hover:bg-ink/5"
+                          >
+                            {copiedConfig ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+                            {copiedConfig ? 'Copied' : 'Copy MCP Config'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void copyText(clientConfig.skill_md_content, setCopiedSkill)}
+                            disabled={!clientConfig.skill_md_content}
+                            className="inline-flex items-center gap-1.5 rounded-pill border border-ink-hairline px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/50 hover:bg-ink/5 disabled:opacity-50"
+                          >
+                            {copiedSkill ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+                            {copiedSkill ? 'Copied' : 'Copy SKILL.md'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={downloadSkill}
+                            disabled={!clientConfig.skill_md_content}
+                            className="inline-flex items-center gap-1.5 rounded-pill border border-ink-hairline px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/50 hover:bg-ink/5 disabled:opacity-50"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden /> Download SKILL.md
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-[12px] leading-relaxed text-ink-muted">MCP config is not available right now. Make sure the local backend is running.</p>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Recent MCP Activity */}
+              <div className="mt-3 rounded-card border border-ink-hairline bg-white/30">
+                <button
+                  type="button"
+                  onClick={() => setActivityOpen((value) => !value)}
+                  aria-expanded={activityOpen}
+                  className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left text-[13px] font-medium"
+                >
+                  Recent MCP Activity
+                  <ChevronDown className={cn('h-4 w-4 shrink-0 text-ink-muted transition-transform', activityOpen ? 'rotate-180' : '')} aria-hidden />
+                </button>
+                {activityOpen ? (
+                  <div className="border-t border-ink-hairline px-3 py-3">
+                    {auditLoading ? (
+                      <p className="text-[12px] text-ink-muted">Loading activity…</p>
+                    ) : auditError ? (
+                      <p className="text-[12px] leading-relaxed text-ink-muted">MCP activity is not available right now. Make sure the local backend is running.</p>
+                    ) : auditEntries.length === 0 ? (
+                      <p className="text-[12px] leading-relaxed text-ink-muted">No MCP activity yet. External agent calls appear here with zero email content.</p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {auditEntries.map((entry) => (
+                          <li key={entry.id} className="flex items-start justify-between gap-2 rounded-card border border-ink-hairline px-2.5 py-2">
+                            <div className="min-w-0">
+                              <p className="font-mono text-[12px] text-ink">{entry.tool_name}</p>
+                              <p className="mt-0.5 font-mono text-[12px] text-ink-muted">{formatAuditTime(entry.timestamp)}</p>
+                            </div>
+                            <div className="flex shrink-0 flex-col items-end gap-1">
+                              <span className={cn('rounded-[2px] border px-1.5 py-0.5 font-mono text-[12px]', outcomeTone(entry.outcome))}>{entry.outcome}</span>
+                              <span className="font-mono text-[12px] text-ink-muted">{entry.privacy_mode === 'black_box' ? 'Black Box' : 'Standard'}</span>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </section>
 

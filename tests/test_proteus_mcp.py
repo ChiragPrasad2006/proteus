@@ -2378,5 +2378,158 @@ class McpSanitizerUnitTests(unittest.TestCase):
         self.assertEqual(_score_thread(["sam", "sam", "sam", "missing"], thread), 0.5)
 
 
+class McpClientConfigTests(_McpTestBase, _LeakAssertions):
+    """GET /api/mcp/client-config is read-only, account-free, and secret-free."""
+
+    def test_client_config_returns_valid_json_and_skill(self) -> None:
+        response = self.client.get("/api/mcp/client-config")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assert_no_leak(response, "client-config")
+        body = response.json()
+        self.assertEqual(
+            set(body),
+            {
+                "command",
+                "args",
+                "env",
+                "mcp_config_json",
+                "skill_md_path",
+                "skill_md_content",
+            },
+        )
+        config = json.loads(body["mcp_config_json"])
+        self.assertIn("mcpServers", config)
+        self.assertIn("proteus", config["mcpServers"])
+        server = config["mcpServers"]["proteus"]
+        self.assertEqual(
+            server["env"]["PROTEUS_API_URL"], "http://127.0.0.1:8000"
+        )
+        self.assertTrue(body["command"])
+        self.assertTrue(body["args"])
+        self.assertIn(
+            body["args"], (["--mcp"], ["-m", "mcp_server.proteus_mcp"])
+        )
+        self.assertTrue(body["skill_md_content"].strip())
+        for tool in (
+            "proteus_draft_email",
+            "proteus_draft_reply",
+            "proteus_tweak_draft",
+            "proteus_manage_draft",
+            "proteus_send_draft",
+        ):
+            self.assertIn(tool, body["skill_md_content"])
+        self.assertTrue(
+            body["skill_md_path"].replace("\\", "/").endswith("mcp_server/SKILL.md")
+        )
+        lowered = body["mcp_config_json"].lower()
+        for forbidden in ("authorization", "password", "refresh_token", "access_token"):
+            self.assertNotIn(forbidden, lowered)
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, body["mcp_config_json"])
+
+
+class LauncherMcpEntrypointTests(unittest.TestCase):
+    """launcher.py --mcp hands straight to proteus_mcp.main with clean stdout."""
+
+    def test_mcp_flag_routes_to_proteus_mcp_main_with_clean_stdout(self) -> None:
+        import contextlib
+        import io
+        import launcher
+
+        calls = {"mcp_main": 0}
+
+        def fake_mcp_main() -> None:
+            calls["mcp_main"] += 1
+
+        def forbid(name: str):
+            def _raise(*args: Any, **kwargs: Any) -> None:
+                raise AssertionError(f"{name} must not run in --mcp mode")
+            return _raise
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["Proteus.exe", "--mcp", "--api-url", "http://127.0.0.1:8123"],
+            ),
+            patch.dict(os.environ, {}, clear=False),
+            patch("mcp_server.proteus_mcp.main", side_effect=fake_mcp_main),
+            patch.object(launcher, "cleanup_stale_ports", forbid("cleanup_stale_ports")),
+            patch.object(launcher, "setup_environment", forbid("setup_environment")),
+            patch.object(launcher, "build_frontend", forbid("build_frontend")),
+            patch.object(launcher, "ensure_ollama", forbid("ensure_ollama")),
+            patch.object(launcher, "start_backend", forbid("start_backend")),
+            patch.object(launcher, "open_browser", forbid("open_browser")),
+            patch.object(launcher, "cleanup", forbid("cleanup")),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            exit_code = launcher.main()
+            api_url = os.environ.get("PROTEUS_API_URL")
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(calls["mcp_main"], 1)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(api_url, "http://127.0.0.1:8123")
+
+    def test_proteus_mcp_exposes_main_helper(self) -> None:
+        import mcp_server.proteus_mcp as bridge
+
+        self.assertTrue(callable(getattr(bridge, "main", None)))
+
+
+class McpAuditEndpointTests(_McpTestBase, _LeakAssertions):
+    """GET /api/mcp/audit returns recent, account-scoped, content-free rows."""
+
+    def test_audit_returns_recent_entries_with_zero_email_content(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        other_id = self._create_account("beta@example.com")
+        self._seed_profile(account_id)
+        self._seed_contacts(account_id)
+
+        with self._draft_patch(), self._retrieval_patch():
+            draft = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={
+                    "to": ["sam.park@vertex.ai"],
+                    "instruction": "Share the updated launch timeline.",
+                    "subject_hint": "Confidential launch timeline",
+                },
+            )
+        self.assertEqual(draft.status_code, 200, draft.text)
+
+        response = self.client.get(
+            "/api/mcp/audit?limit=10", headers=self._headers(account_id)
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assert_no_leak(response, "audit")
+        body = response.json()
+        self.assertGreaterEqual(body["count"], 1)
+        entry = body["entries"][0]
+        self.assertEqual(entry["tool_name"], "draft-email")
+        self.assertEqual(entry["outcome"], "staged")
+        self.assertEqual(entry["privacy_mode"], "standard")
+
+        text = response.text
+        for forbidden in (
+            PRIVATE_SUBJECT,
+            "Confidential launch timeline",
+            "sam.park@vertex.ai",
+            "alpha@example.com",
+            "Hi Sam",
+            SENT_BODY,
+        ):
+            self.assertNotIn(forbidden, text)
+
+        other = self.client.get(
+            "/api/mcp/audit?limit=10", headers=self._headers(other_id)
+        )
+        self.assertEqual(other.status_code, 200, other.text)
+        self.assertEqual(other.json()["count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
