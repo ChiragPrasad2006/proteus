@@ -13,7 +13,9 @@ Concretely, the router never returns:
 
 Everything that leaves the enclave is either a staged draft the user asked
 for, an enum label, or an integer count.  Drafts are always staged as
-``PENDING_REVIEW``; Phase 1 has no send path and no "Black Box" mode.
+``PENDING_REVIEW``.  Phase 2 adds a gated ``send-draft`` route that only acts
+on an already-staged draft id according to the account's send policy, plus an
+optional "Black Box" mode that hides subject/body text from the caller.
 
 The router is mounted by :func:`backend.main.create_app` under
 ``/api/mcp``.  It deliberately reuses the existing backend pipeline
@@ -26,18 +28,19 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from backend.automation.contact_resolver import ContactResolver
 from backend.config import Settings
 from backend.generation import DrafterUnavailable, QwenDrafter
-from backend.schemas import DraftTweakRequest
+from backend.schemas import ApproveAndLearnRequest, ApproveAndLearnResponse, DraftTweakRequest
 from backend.storage import ChatSessionStore, ProfileStore
 from backend.storage.account_manager import AccountInfo
 
@@ -55,6 +58,10 @@ _THREAD_MATCH_FLOOR = 0.34
 
 #: Two thread scores within this distance of each other are "tied" (ambiguous).
 _THREAD_AMBIGUITY_MARGIN = 0.08
+
+#: In-process guard preventing concurrent double-sends for the same staged draft.
+_SEND_IN_FLIGHT_LOCK = threading.Lock()
+_SEND_IN_FLIGHT: set[tuple[str, str]] = set()
 
 
 # --------------------------------------------------------------------------- #
@@ -101,6 +108,17 @@ class McpManageDraftRequest(_StrictModel):
     draft_id: str | None = None
 
 
+class McpSendDraftRequest(_StrictModel):
+    """Body for ``POST /api/mcp/send-draft``.
+
+    Deliberately accepts only a staged draft id and the confirmation flag:
+    never raw subject, body, or recipient overrides.
+    """
+
+    draft_id: str = Field(min_length=1)
+    confirm_send: StrictBool = False
+
+
 class McpDraftResponse(_StrictModel):
     """The single sanitized draft schema returned by every drafting tool."""
 
@@ -109,10 +127,12 @@ class McpDraftResponse(_StrictModel):
     to: list[str] = Field(default_factory=list)
     cc: list[str] = Field(default_factory=list)
     bcc: list[str] = Field(default_factory=list)
-    subject: str = ""
-    body: str = ""
+    subject: str | None = ""
+    body: str | None = ""
     explainability: dict[str, Any] = Field(default_factory=dict)
     workspace_url: str = ""
+    redacted: bool = False
+    privacy_mode: str = "standard"
 
 
 # --------------------------------------------------------------------------- #
@@ -251,6 +271,7 @@ def create_mcp_router(
     build_incoming_thread_context: Callable[..., str],
     resolve_reply_targets: Callable[..., dict[str, Any]],
     inbox_connector_for_account: Callable[[Settings], Any],
+    approve_and_learn: Callable[[Settings, ApproveAndLearnRequest], ApproveAndLearnResponse],
 ) -> APIRouter:
     """Build the ``/api/mcp`` router.
 
@@ -341,6 +362,12 @@ def create_mcp_router(
     def _workspace_url(draft_id: str) -> str:
         return f"{WORKSPACE_BASE_URL}/workspace?draft_id={draft_id}"
 
+    def _privacy_mode(store: ProfileStore) -> tuple[str, bool]:
+        """Return ``(privacy_mode, redacted)`` for this account's MCP settings."""
+        settings_row = store.get_mcp_settings()
+        black_box = bool(settings_row.get("black_box_mode"))
+        return ("black_box" if black_box else "standard"), black_box
+
     def _stage_draft(
         *,
         store: ProfileStore,
@@ -392,6 +419,7 @@ def create_mcp_router(
         audience_type: str,
         resolution_meta: dict[str, Any],
         recipient_profiles: dict[str, Any],
+        tool_name: str,
     ) -> McpDraftResponse:
         """Stage a draft, mirror its workspace card, and build the sanitized response."""
         draft_id = _stage_draft(
@@ -421,16 +449,28 @@ def create_mcp_router(
             audience_type=audience_type,
             resolution_meta=resolution_meta,
         )
+        privacy_mode, redacted = _privacy_mode(store)
+        store.record_mcp_audit(
+            tool_name=tool_name,
+            outcome="staged",
+            draft_id=draft_id,
+            action="draft",
+            audience_type=audience_type,
+            recipient_count=len(to) + len(cc) + len(bcc),
+            privacy_mode=privacy_mode,
+        )
         return McpDraftResponse(
             draft_id=draft_id,
             status="PENDING_REVIEW",
             to=to,
             cc=cc,
             bcc=bcc,
-            subject=subject,
-            body=body,
+            subject=None if redacted else subject,
+            body=None if redacted else body,
             explainability=_sanitize_explainability(resolution_meta),
             workspace_url=_workspace_url(draft_id),
+            redacted=redacted,
+            privacy_mode=privacy_mode,
         )
 
     def _load_local_threads(
@@ -578,6 +618,7 @@ def create_mcp_router(
             audience_type=audience_type,
             resolution_meta=resolution_meta,
             recipient_profiles=recipient_profiles,
+            tool_name="draft-email",
         )
 
     @router.post("/draft-reply", response_model=McpDraftResponse)
@@ -709,6 +750,7 @@ def create_mcp_router(
             audience_type=audience_type,
             resolution_meta=resolution_meta,
             recipient_profiles=recipient_profiles,
+            tool_name="draft-reply",
         )
 
     @router.post("/tweak-draft", response_model=McpDraftResponse)
@@ -761,16 +803,30 @@ def create_mcp_router(
         )
         resolution_meta = dict(revised.get("resolution_meta") or {})
         audience_type = str(revised.get("audience_type") or "1on1_private")
+        privacy_mode, redacted = _privacy_mode(store)
+        revised_subject = str(revised.get("subject") or subject)
+        revised_body = str(revised.get("body") or "")
+        store.record_mcp_audit(
+            tool_name="tweak-draft",
+            outcome="tweaked",
+            draft_id=request.draft_id,
+            action="tweak",
+            audience_type=audience_type,
+            recipient_count=len(to_emails) + len(cc_emails) + len(bcc_emails),
+            privacy_mode=privacy_mode,
+        )
         return McpDraftResponse(
             draft_id=request.draft_id,
             status="PENDING_REVIEW",
             to=to_emails,
             cc=cc_emails,
             bcc=bcc_emails,
-            subject=str(revised.get("subject") or subject),
-            body=str(revised.get("body") or ""),
+            subject=None if redacted else revised_subject,
+            body=None if redacted else revised_body,
             explainability=_sanitize_explainability(resolution_meta),
             workspace_url=_workspace_url(request.draft_id),
+            redacted=redacted,
+            privacy_mode=privacy_mode,
         )
 
     @router.post("/manage-draft", response_model=None)
@@ -785,7 +841,8 @@ def create_mcp_router(
                 {
                     "account_id": item.account_id,
                     "provider": item.provider,
-                    "label": item.display_name or item.email,
+                    "label": (item.display_name or "").strip()
+                    or f"{str(item.provider).title()} ({item.account_id[:6]})",
                 }
                 for item in account_manager.list_accounts()
             ]
@@ -815,10 +872,196 @@ def create_mcp_router(
             ChatSessionStore(
                 acc_settings.chat_sessions_path
             ).delete_draft_card_by_draft_id(request.draft_id)
+            envelope = dict(pending.get("request") or {})
+            privacy_mode, _ = _privacy_mode(store)
+            store.record_mcp_audit(
+                tool_name="manage-draft",
+                outcome="discarded",
+                draft_id=request.draft_id,
+                action="discard",
+                audience_type=str(pending.get("audience_type") or "1on1_private"),
+                recipient_count=len(envelope.get("to") or [])
+                + len(envelope.get("cc") or [])
+                + len(envelope.get("bcc") or []),
+                privacy_mode=privacy_mode,
+            )
             return {"discarded": True, "draft_id": request.draft_id}
         raise HTTPException(
             status_code=422, detail="action must be 'status' or 'discard'."
         )
+
+    @router.post("/send-draft", response_model=None)
+    def send_draft(
+        request: McpSendDraftRequest,
+        ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx),
+    ) -> dict[str, Any] | JSONResponse:
+        """Send an already-staged draft according to the account's send policy.
+
+        The body can only name a staged ``draft_id`` and set ``confirm_send``;
+        raw subject/body/recipient overrides are rejected at the schema edge.
+        """
+        _, acc_settings = _require_account(ctx)
+        store = ProfileStore(acc_settings)
+        settings_row = store.get_mcp_settings()
+        send_policy = str(settings_row.get("send_policy") or "stage_only")
+        privacy_mode, redacted = _privacy_mode(store)
+        pending = store.load_pending_draft(request.draft_id)
+        if pending is None:
+            return _error(
+                404, "DRAFT_NOT_FOUND", "Staged draft not found for this account."
+            )
+        envelope = dict(pending.get("request") or {})
+        to_emails = [str(item) for item in (envelope.get("to") or [])]
+        cc_emails = [str(item) for item in (envelope.get("cc") or [])]
+        bcc_emails = [str(item) for item in (envelope.get("bcc") or [])]
+        audience_type = str(
+            pending.get("audience_type")
+            or envelope.get("audience_type")
+            or "1on1_private"
+        )
+        recipient_count = len(to_emails) + len(cc_emails) + len(bcc_emails)
+        workspace_url = _workspace_url(request.draft_id)
+        subject = str(envelope.get("subject") or "")
+        body = str(pending.get("draft") or "")
+
+        def _audit(outcome: str) -> None:
+            store.record_mcp_audit(
+                tool_name="send-draft",
+                outcome=outcome,
+                draft_id=request.draft_id,
+                action="send",
+                audience_type=audience_type,
+                recipient_count=recipient_count,
+                privacy_mode=privacy_mode,
+            )
+
+        if not request.confirm_send:
+            _audit("confirmation_required")
+            return {
+                "status": "CONFIRMATION_REQUIRED",
+                "draft_id": request.draft_id,
+                "send_policy": send_policy,
+                "privacy_mode": privacy_mode,
+                "redacted": redacted,
+                "workspace_url": workspace_url,
+                "message": "Set confirm_send=true after explicit user approval.",
+            }
+
+        if send_policy == "stage_only":
+            _audit("needs_approval")
+            return {
+                "status": "NEEDS_USER_APPROVAL",
+                "draft_id": request.draft_id,
+                "send_policy": send_policy,
+                "privacy_mode": privacy_mode,
+                "redacted": redacted,
+                "workspace_url": workspace_url,
+                "message": (
+                    "Account is in Stage-Only mode. Open workspace_url to review and send."
+                ),
+            }
+        elif send_policy == "approved_contacts":
+            all_recipients = to_emails + cc_emails + bcc_emails
+            all_approved = bool(all_recipients) and all(
+                store.is_recipient_approved(email) for email in all_recipients
+            )
+            if not all_approved:
+                _audit("needs_approval")
+                return {
+                    "status": "NEEDS_USER_APPROVAL",
+                    "draft_id": request.draft_id,
+                    "send_policy": send_policy,
+                    "privacy_mode": privacy_mode,
+                    "redacted": redacted,
+                    "workspace_url": workspace_url,
+                    "message": (
+                        "One or more recipients are not approved contacts. "
+                        "Open workspace_url to review and send."
+                    ),
+                }
+        elif send_policy != "full_auto":
+            _audit("needs_approval")
+            return {
+                "status": "NEEDS_USER_APPROVAL",
+                "draft_id": request.draft_id,
+                "send_policy": send_policy,
+                "privacy_mode": privacy_mode,
+                "redacted": redacted,
+                "workspace_url": workspace_url,
+                "message": (
+                    "Send policy does not allow automatic send. "
+                    "Open workspace_url to review and send."
+                ),
+            }
+
+        send_key = (str(acc_settings.sqlite_path), request.draft_id)
+        with _SEND_IN_FLIGHT_LOCK:
+            if send_key in _SEND_IN_FLIGHT:
+                _audit("blocked")
+                return _error(
+                    409,
+                    "SEND_IN_PROGRESS",
+                    "This draft is already being sent.",
+                    workspace_url=workspace_url,
+                )
+            _SEND_IN_FLIGHT.add(send_key)
+
+        try:
+            try:
+                result = approve_and_learn(
+                    acc_settings,
+                    ApproveAndLearnRequest(
+                        draft_id=request.draft_id,
+                        final_subject=subject,
+                        final_body=body,
+                    ),
+                )
+            except Exception:
+                _audit("blocked")
+                return _error(
+                    502,
+                    "SEND_FAILED",
+                    "The local mail connector could not send this draft.",
+                    workspace_url=workspace_url,
+                )
+            if getattr(result, "status", "") != "SENT":
+                _audit("blocked")
+                return _error(
+                    502,
+                    "SEND_FAILED",
+                    "The local mail connector could not send this draft.",
+                    workspace_url=workspace_url,
+                )
+            store.delete_pending_draft(request.draft_id)
+        finally:
+            with _SEND_IN_FLIGHT_LOCK:
+                _SEND_IN_FLIGHT.discard(send_key)
+
+        _audit("sent")
+        sent_at = datetime.now(timezone.utc).isoformat()
+        if redacted:
+            receipt: dict[str, Any] = {
+                "recipient_count": recipient_count,
+                "subject": None,
+                "body": None,
+            }
+        else:
+            receipt = {
+                "to": to_emails,
+                "cc": cc_emails,
+                "bcc": bcc_emails,
+                "subject": subject,
+                "body": body,
+            }
+        return {
+            "status": "SENT",
+            "draft_id": request.draft_id,
+            "sent_at": sent_at,
+            "receipt": receipt,
+            "privacy_mode": privacy_mode,
+            "redacted": redacted,
+            "workspace_url": workspace_url,
+        }
 
     return router
 
@@ -827,4 +1070,5 @@ __all__ = [
     "create_mcp_router",
     "_sanitize_explainability",
     "McpDraftResponse",
+    "McpSendDraftRequest",
 ]

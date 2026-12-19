@@ -1,7 +1,7 @@
-"""Proteus stdio MCP server (Phase 1 privacy enclave).
+"""Proteus stdio MCP server (Phase 2 privacy enclave).
 
-Exposes exactly four staging-only tools over `stdio`, backed by the local
-Proteus backend over HTTP.
+Exposes five tools over `stdio`, backed by the local Proteus backend over
+HTTP: four staging tools plus gated ``proteus_send_draft``.
 
 Design constraints (see ``mcp_server/SKILL.md`` for the host-agent contract):
 
@@ -11,9 +11,10 @@ Design constraints (see ``mcp_server/SKILL.md`` for the host-agent contract):
   runs as its own process, and loading the embedding model and vector store
   here would double the memory/VRAM footprint of a machine that already runs
   the local LLM.
-* **Stage only.** There is no send tool and no automatic dispatch.  Every
-  draft is staged as ``PENDING_REVIEW`` and the user sends it from the
-  Proteus workspace.
+* **Safe by default.** Every account starts in ``stage_only`` send policy.
+  ``proteus_send_draft`` only acts on an already-staged draft id and only
+  dispatches when ``confirm_send=True`` and the account's send policy allows
+  it; otherwise the user sends it from the Proteus workspace.
 * **No raw data out.** The backend already sanitizes its responses; this
   bridge only forwards them.  It never asks the backend for inbox listings,
   thread text, or style rules.
@@ -41,6 +42,7 @@ __all__ = [
     "proteus_draft_reply",
     "proteus_tweak_draft",
     "proteus_manage_draft",
+    "proteus_send_draft",
 ]
 
 #: Default backend origin; override with PROTEUS_API_URL.
@@ -260,6 +262,35 @@ def proteus_manage_draft(
     return _request(
         "manage-draft",
         {"action": action, "draft_id": draft_id},
+        account_id,
+    )
+
+
+@mcp.tool()
+def proteus_send_draft(
+    draft_id: str,
+    confirm_send: bool = False,
+    account_id: str | None = None,
+) -> dict[str, Any]:
+    """Send an already-staged draft, subject to the account's send policy.
+
+    Only call with ``confirm_send=True`` after the user explicitly said to
+    send the email in the current turn. Proteus enforces the account's send
+    policy (stage_only, approved_contacts, full_auto) and safe defaults.
+
+    Args:
+        draft_id: The id of the staged draft to send.
+        confirm_send: Must be True to dispatch; False returns
+            CONFIRMATION_REQUIRED and never sends.
+        account_id: Optional Proteus account id; omit to use the active account.
+
+    Returns:
+        CONFIRMATION_REQUIRED, NEEDS_USER_APPROVAL (with workspace_url), a
+        Sent Receipt with status SENT, or a privacy-safe error.
+    """
+    return _request(
+        "send-draft",
+        {"draft_id": draft_id, "confirm_send": confirm_send is True},
         account_id,
     )
 

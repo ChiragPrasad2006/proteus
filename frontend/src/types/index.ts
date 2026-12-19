@@ -355,3 +355,25 @@ export interface InitialSyncStatus {
   last_synced_at: string
   error: string
 }
+
+/* ── MCP privacy-enclave controls ──────────────────────────────────────── */
+
+export type McpSendPolicy = 'stage_only' | 'approved_contacts' | 'full_auto'
+
+export interface McpSettings {
+  send_policy: McpSendPolicy
+  black_box_mode: boolean
+  updated_at?: string
+}
+
+export interface McpAuditEntry {
+  id: number
+  timestamp: string
+  tool_name: string
+  draft_id: string
+  action: string
+  outcome: string
+  audience_type: AudienceMode
+  recipient_count: number
+  privacy_mode: 'standard' | 'black_box'
+}

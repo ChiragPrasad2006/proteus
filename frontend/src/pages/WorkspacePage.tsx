@@ -100,6 +100,7 @@ export function WorkspacePage() {
 
   const [banner, setBanner] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [accountHydrated, setAccountHydrated] = useState(false)
   const [syncStatus, setSyncStatus] = useState<InitialSyncStatus | null>(null)
   const wasSyncRunningRef = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
@@ -138,6 +139,8 @@ export function WorkspacePage() {
         if (activeId) await setActiveAccount(activeId)
       } catch (err) {
         if (!disposed) setBanner(humanError(err))
+      } finally {
+        if (!disposed) setAccountHydrated(true)
       }
     }
     void hydrateFromRedirect()
@@ -151,6 +154,36 @@ export function WorkspacePage() {
     else if (isTablet) setDraftSheetOpen(true)
     else if (layout.rightCollapsed) update({ rightCollapsed: false })
   }, [selectDraft, isMobile, isTablet, setMobileTab, setDraftSheetOpen, layout.rightCollapsed, update])
+
+  /* ── /workspace?draft_id=<id> deep link (MCP staged drafts) ──────────── */
+  const deepLinkRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!accountHydrated || locked || !account?.id) return
+    const draftId = new URLSearchParams(window.location.search).get('draft_id')
+    if (!draftId) return
+    const accountId = account.id
+    const key = `${accountId}:${draftId}`
+    if (deepLinkRef.current === key) return
+    deepLinkRef.current = key
+    let disposed = false
+    void (async () => {
+      try {
+        const card = await api.getDraft(draftId, accountId)
+        if (disposed) return
+        useDraftState.getState().ingestStagedDraft(card, accountId)
+        focusDraft(card.id)
+      } catch (err) {
+        if (!disposed) setBanner(humanError(err))
+      } finally {
+        if (!disposed) {
+          const url = new URL(window.location.href)
+          url.searchParams.delete('draft_id')
+          window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+        }
+      }
+    })()
+    return () => { disposed = true }
+  }, [accountHydrated, locked, account?.id, focusDraft])
 
   /* ── Chat turn with AbortController cancel ───────────────────────────── */
   const handleSend = useCallback(async (text: string) => {

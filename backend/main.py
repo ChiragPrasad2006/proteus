@@ -106,6 +106,10 @@ from backend.schemas import (
     ConnectAppPasswordRequest,
     ConnectZohoRequest,
     MailboxConnectResponse,
+    McpAuditEntry,
+    McpAuditListResponse,
+    McpSettingsResponse,
+    McpSettingsUpdateRequest,
     OnboardingRequest,
     OutlookAuthStartResponse,
     OutlookOAuthConfigureRequest,
@@ -128,6 +132,7 @@ from backend.schemas import (
     RetrievedExample,
     SendReceipt,
     SessionPinRequest,
+    StagedDraftDetailResponse,
     UserStyleProfile,
 )
 from backend.storage import (
@@ -1981,6 +1986,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return DraftTweakResponse(**revised)
 
+    @app.get("/api/draft/{draft_id}", response_model=StagedDraftDetailResponse)
+    def get_staged_draft(
+        draft_id: str, ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx)
+    ) -> StagedDraftDetailResponse:
+        """Load a staged draft by id for the current account (workspace deep link)."""
+        _, acc_settings = ctx
+        store = ProfileStore(acc_settings)
+        pending = store.load_pending_draft(draft_id)
+        if pending is None:
+            raise HTTPException(status_code=404, detail="Staged draft not found for this account.")
+        envelope = dict(pending.get("request") or {})
+        resolution_meta = dict(pending.get("resolution_meta") or envelope.get("resolution_meta") or {})
+        audience_type = str(pending.get("audience_type") or envelope.get("audience_type") or "1on1_private")
+        if audience_type not in ("1on1_private", "group_cc", "broadcast_bcc"):
+            audience_type = "1on1_private"
+        return StagedDraftDetailResponse(
+            draft_id=draft_id,
+            status="PENDING_REVIEW",
+            to=[str(item) for item in (envelope.get("to") or [])],
+            cc=[str(item) for item in (envelope.get("cc") or [])],
+            bcc=[str(item) for item in (envelope.get("bcc") or [])],
+            subject=str(envelope.get("subject") or ""),
+            body=str(pending.get("draft") or ""),
+            audience_type=cast(Any, audience_type),
+            resolution_meta=resolution_meta,
+            model_used=acc_settings.model_name or "",
+            review_reason="",
+        )
+
     @app.patch("/api/draft/{draft_id}", response_model=DraftUpdateResponse)
     def update_staged_draft(
         draft_id: str,
@@ -2083,17 +2117,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connector_factory=lambda: _connector_for_account(acc_settings),
         ).dispatch(request)
 
+    def _run_approve_and_learn(
+        acc_settings: Settings, request: ApproveAndLearnRequest
+    ) -> ApproveAndLearnResponse:
+        """Shared dispatch + style-learning pipeline for UI and MCP send."""
+        learner = StyleLearner(
+            acc_settings,
+            connector_factory=lambda: _connector_for_account(acc_settings),
+        )
+        return learner.approve_and_learn(request)
+
     @app.post("/api/email/approve-and-learn", response_model=ApproveAndLearnResponse)
     def approve_and_learn(
         request: ApproveAndLearnRequest, ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx)
     ) -> ApproveAndLearnResponse:
         """Approve a pending draft and extract style rules from user edits."""
         _, acc_settings = ctx
-        learner = StyleLearner(
-            acc_settings,
-            connector_factory=lambda: _connector_for_account(acc_settings),
-        )
-        return learner.approve_and_learn(request)
+        return _run_approve_and_learn(acc_settings, request)
 
     # --- Read-only Inbox threads & manual thread-aware reply drafting -------
     def _build_incoming_thread_context(messages: list[dict[str, Any]], max_chars: int = 2200) -> str:
@@ -2183,7 +2223,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "references": references,
         }
 
-    # --- Phase 1 Privacy-Enclave MCP bridge (read-safe, staging-only) -------
+    # --- MCP privacy settings & audit endpoints (account-scoped) ------------
+    @app.get("/api/mcp/settings", response_model=McpSettingsResponse)
+    def get_mcp_settings(
+        ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx),
+    ) -> McpSettingsResponse:
+        _, acc_settings = ctx
+        return McpSettingsResponse(**ProfileStore(acc_settings).get_mcp_settings())
+
+    @app.patch("/api/mcp/settings", response_model=McpSettingsResponse)
+    def update_mcp_settings_api(
+        request: McpSettingsUpdateRequest,
+        ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx),
+    ) -> McpSettingsResponse:
+        _, acc_settings = ctx
+        updated = ProfileStore(acc_settings).update_mcp_settings(
+            send_policy=request.send_policy,
+            black_box_mode=request.black_box_mode,
+        )
+        return McpSettingsResponse(**updated)
+
+    @app.get("/api/mcp/audit", response_model=McpAuditListResponse)
+    def get_mcp_audit(
+        limit: int = Query(default=30, ge=1, le=200),
+        ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx),
+    ) -> McpAuditListResponse:
+        _, acc_settings = ctx
+        entries = ProfileStore(acc_settings).list_mcp_audit(limit=limit)
+        return McpAuditListResponse(
+            entries=[McpAuditEntry(**row) for row in entries],
+            count=len(entries),
+        )
+
+    # --- Phase 2 Privacy-Enclave MCP bridge (gated send, Black Box) --------
     # Mounted after the shared pipeline and reply helpers so the MCP surface
     # reuses the exact same account scoping, retrieval, resolution, reply
     # envelope, and drafting code as the UI without duplicating them.
@@ -2199,6 +2271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             build_incoming_thread_context=_build_incoming_thread_context,
             resolve_reply_targets=_resolve_reply_targets,
             inbox_connector_for_account=_inbox_connector_for_account,
+            approve_and_learn=_run_approve_and_learn,
         )
     )
 

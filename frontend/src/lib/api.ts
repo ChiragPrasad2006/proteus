@@ -12,6 +12,8 @@ import type {
   InboxThreadDetail,
   InboxThreadSummary,
   InitialSyncStatus,
+  McpSendPolicy,
+  McpSettings,
   OnboardingStatus,
   Provider,
   ZohoRegion,
@@ -328,6 +330,17 @@ async function request<T>(path: string, init?: RequestInit & { accountId?: strin
   return (await res.json()) as T
 }
 
+function toMcpSettings(value: unknown): McpSettings {
+  const raw = asRecord(value)
+  const policy = raw.send_policy
+  const sendPolicy: McpSendPolicy = policy === 'approved_contacts' || policy === 'full_auto' ? policy : 'stage_only'
+  return {
+    send_policy: sendPolicy,
+    black_box_mode: Boolean(raw.black_box_mode),
+    updated_at: asString(raw.updated_at),
+  }
+}
+
 export const api = {
   health: () => request<HealthReport>('/health'),
 
@@ -613,4 +626,28 @@ export const api = {
 
   initialSyncStatus: (accountId?: string): Promise<InitialSyncStatus> =>
     request<InitialSyncStatus>('/onboarding/initial-sync/status', { accountId }),
+
+  /* ── MCP deep link & privacy controls ─────────────────────────────────── */
+
+  getDraft: async (draftId: string, accountId?: string): Promise<EmailDraft> => {
+    const raw = asRecord(await request<unknown>(`/draft/${encodeURIComponent(draftId)}`, { accountId }))
+    return normalizeEmailDraft(raw, asString(raw.review_reason))
+  },
+
+  mcpSettings: async (accountId?: string): Promise<McpSettings> => {
+    const raw = await request<unknown>('/mcp/settings', { accountId })
+    return toMcpSettings(raw)
+  },
+
+  updateMcpSettings: async (
+    payload: { send_policy?: McpSendPolicy; black_box_mode?: boolean },
+    accountId?: string,
+  ): Promise<McpSettings> => {
+    const raw = await request<unknown>('/mcp/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      accountId,
+    })
+    return toMcpSettings(raw)
+  },
 }

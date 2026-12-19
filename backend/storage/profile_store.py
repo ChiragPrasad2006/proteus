@@ -97,7 +97,33 @@ class ProfileStore:
                     summary_json TEXT NOT NULL,
                     cached_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS mcp_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    send_policy TEXT NOT NULL DEFAULT 'stage_only',
+                    black_box_mode INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mcp_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    draft_id TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    audience_type TEXT NOT NULL DEFAULT '1on1_private',
+                    recipient_count INTEGER NOT NULL DEFAULT 0,
+                    privacy_mode TEXT NOT NULL DEFAULT 'standard'
+                );
+                CREATE INDEX IF NOT EXISTS idx_mcp_audit_log_id
+                    ON mcp_audit_log(id DESC);
                 """
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO mcp_settings (id, send_policy, black_box_mode, updated_at)
+                VALUES (1, 'stage_only', 0, ?)
+                """,
+                (datetime.now(timezone.utc).isoformat(),),
             )
             # Idempotent migrations for existing databases
             self._ensure_column(
@@ -707,6 +733,157 @@ class ProfileStore:
             )
         merged["running"] = merged["stage"] in self._RUNNING_SYNC_STAGES
         return merged
+
+    # --- MCP privacy-enclave settings & audit log (zero content stored) ----
+    MCP_SEND_POLICIES = ("stage_only", "approved_contacts", "full_auto")
+    MCP_AUDIT_OUTCOMES = (
+        "staged",
+        "tweaked",
+        "discarded",
+        "confirmation_required",
+        "needs_approval",
+        "sent",
+        "blocked",
+    )
+
+    def get_mcp_settings(self) -> dict[str, Any]:
+        """Return this account's MCP send policy and Black Box flag."""
+        with sqlite3.connect(self.settings.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT send_policy, black_box_mode, updated_at FROM mcp_settings WHERE id = 1"
+            ).fetchone()
+            if not row:
+                now = datetime.now(timezone.utc).isoformat()
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO mcp_settings (id, send_policy, black_box_mode, updated_at)
+                    VALUES (1, 'stage_only', 0, ?)
+                    """,
+                    (now,),
+                )
+                return {
+                    "send_policy": "stage_only",
+                    "black_box_mode": False,
+                    "updated_at": now,
+                }
+        policy = row[0] if row[0] in self.MCP_SEND_POLICIES else "stage_only"
+        return {
+            "send_policy": policy,
+            "black_box_mode": bool(row[1]),
+            "updated_at": str(row[2]),
+        }
+
+    def update_mcp_settings(
+        self,
+        send_policy: str | None = None,
+        black_box_mode: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update this account's MCP settings and return the new values."""
+        current = self.get_mcp_settings()
+        if send_policy is not None:
+            if send_policy not in self.MCP_SEND_POLICIES:
+                raise ValueError(f"Unsupported send_policy: {send_policy!r}")
+            current["send_policy"] = send_policy
+        if black_box_mode is not None:
+            current["black_box_mode"] = bool(black_box_mode)
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.settings.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO mcp_settings (id, send_policy, black_box_mode, updated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    send_policy = excluded.send_policy,
+                    black_box_mode = excluded.black_box_mode,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    current["send_policy"],
+                    1 if current["black_box_mode"] else 0,
+                    now,
+                ),
+            )
+        current["updated_at"] = now
+        return current
+
+    def record_mcp_audit(
+        self,
+        tool_name: str,
+        outcome: str,
+        draft_id: str = "",
+        action: str = "",
+        audience_type: str = "1on1_private",
+        recipient_count: int = 0,
+        privacy_mode: str = "standard",
+    ) -> None:
+        """Append a content-free MCP audit row (never bodies, subjects, or emails)."""
+        safe_outcome = outcome if outcome in self.MCP_AUDIT_OUTCOMES else "blocked"
+        safe_audience = (
+            audience_type
+            if audience_type in ("1on1_private", "group_cc", "broadcast_bcc")
+            else "1on1_private"
+        )
+        safe_privacy = "black_box" if privacy_mode == "black_box" else "standard"
+        try:
+            count = max(0, int(recipient_count))
+        except (TypeError, ValueError):
+            count = 0
+        with sqlite3.connect(self.settings.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO mcp_audit_log (
+                    timestamp, tool_name, draft_id, action, outcome,
+                    audience_type, recipient_count, privacy_mode
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    str(tool_name),
+                    str(draft_id or ""),
+                    str(action or ""),
+                    safe_outcome,
+                    safe_audience,
+                    count,
+                    safe_privacy,
+                ),
+            )
+
+    def list_mcp_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return the newest MCP audit rows first (limit clamped to 1..500)."""
+        try:
+            safe_limit = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            safe_limit = 50
+        with sqlite3.connect(self.settings.sqlite_path) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT id, timestamp, tool_name, draft_id, action, outcome,
+                       audience_type, recipient_count, privacy_mode
+                FROM mcp_audit_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def is_recipient_approved(self, recipient_email: str) -> bool:
+        """True when this account already has a sent-mail profile for the recipient."""
+        email = (recipient_email or "").strip().lower()
+        if not email:
+            return False
+        with sqlite3.connect(self.settings.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM recipient_profiles
+                WHERE lower(trim(recipient_email)) = ? AND sent_count > 0
+                LIMIT 1
+                """,
+                (email,),
+            ).fetchone()
+        return row is not None
 
     def save_inbox_threads_cache(self, threads: Sequence[dict[str, Any]]) -> int:
         """Cache read-only inbox thread summaries locally for instant workspace loading."""

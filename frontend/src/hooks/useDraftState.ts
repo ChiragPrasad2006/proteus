@@ -26,6 +26,8 @@ interface DraftState {
   accountId: string | null
   hydrate: (cards: EmailDraft[], sessionId: string, accountId: string) => void
   ingestTurnDraft: (card: EmailDraft, sessionId: string, accountId: string) => void
+  /** Load a staged draft directly (for /workspace?draft_id=<id> deep links). */
+  ingestStagedDraft: (card: EmailDraft, accountId: string) => void
   select: (draftId: string | null) => void
   update: (draftId: string, patch: Partial<Pick<WorkspaceDraft, 'to' | 'cc' | 'bcc' | 'subject' | 'body'>>) => void
   saveDraft: (draftId: string) => void
@@ -205,6 +207,28 @@ export const useDraftState = create<DraftState>((set, get) => {
               : existing.versions,
           }
         }
+        return { drafts: { ...state.drafts, [next.id]: next }, selectedDraftId: next.id, accountId }
+      })
+    },
+
+    ingestStagedDraft: (card, accountId) => {
+      const incoming = fromCard(card, `mcp:${card.id}`, accountId)
+      set((state) => {
+        const existing = state.drafts[incoming.id]
+        const next: WorkspaceDraft = existing
+          ? {
+              ...existing,
+              to: incoming.to,
+              cc: incoming.cc,
+              bcc: incoming.bcc,
+              subject: incoming.subject,
+              body: incoming.body,
+              audienceType: incoming.audienceType,
+              resolutionMeta: incoming.resolutionMeta,
+              status: existing.status === 'sent' ? 'sent' : incoming.status,
+              updatedAt: new Date().toISOString(),
+            }
+          : incoming
         return { drafts: { ...state.drafts, [next.id]: next }, selectedDraftId: next.id, accountId }
       })
     },

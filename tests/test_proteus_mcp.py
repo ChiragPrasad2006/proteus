@@ -39,11 +39,13 @@ from backend.automation import Contact, ContactResolver
 from backend.config import Settings
 from backend.main import create_app
 from backend.schemas import (
+    ApproveAndLearnResponse,
     CleanedSentEmail,
     CorpusStatistics,
     GlobalStyleCard,
     GreetingFrequency,
     RecipientProfile,
+    SendReceipt,
     StylometryMetrics,
     UserStyleProfile,
 )
@@ -312,9 +314,13 @@ class McpDraftEmailTests(_McpTestBase, _LeakAssertions):
                 "body",
                 "explainability",
                 "workspace_url",
+                "redacted",
+                "privacy_mode",
             },
         )
         self.assertEqual(body["status"], "PENDING_REVIEW")
+        self.assertFalse(body["redacted"])
+        self.assertEqual(body["privacy_mode"], "standard")
         self.assertEqual(body["to"], ["sam.park@vertex.ai"])
         self.assertEqual(body["subject"], "Launch timeline")
         self.assertTrue(body["draft_id"])
@@ -565,6 +571,8 @@ class McpDraftReplyTests(_McpTestBase, _LeakAssertions):
         self.assertEqual(body["status"], "PENDING_REVIEW")
         self.assertEqual(body["to"], ["sam.park@vertex.ai"])
         self.assertTrue(body["subject"].startswith("Re:"))
+        self.assertFalse(body["redacted"])
+        self.assertEqual(body["privacy_mode"], "standard")
         self.assertEqual(
             set(body),
             {
@@ -577,6 +585,8 @@ class McpDraftReplyTests(_McpTestBase, _LeakAssertions):
                 "body",
                 "explainability",
                 "workspace_url",
+                "redacted",
+                "privacy_mode",
             },
         )
 
@@ -958,8 +968,12 @@ class McpTweakDraftTests(_McpTestBase, _LeakAssertions):
                 "body",
                 "explainability",
                 "workspace_url",
+                "redacted",
+                "privacy_mode",
             },
         )
+        self.assertFalse(body["redacted"])
+        self.assertEqual(body["privacy_mode"], "standard")
 
     def test_adding_cc_recalculates_audience_to_group_cc(self) -> None:
         account_id = self._create_account("alpha@example.com")
@@ -1320,6 +1334,660 @@ class McpAccountIsolationTests(_McpTestBase, _LeakAssertions):
         self.assertEqual(response.status_code, 404, response.text)
         self.assert_no_leak(response, "unknown account")
 
+    def test_account_b_cannot_read_settings_audit_draft_or_send_account_a_draft(self) -> None:
+        owner = self._create_account("owner@example.com")
+        intruder = self._create_account("intruder@example.com")
+        self.client.patch(
+            "/api/mcp/settings",
+            headers=self._headers(owner),
+            json={"send_policy": "full_auto", "black_box_mode": True},
+        )
+        self._seed_profile(owner)
+        self._seed_contacts(owner)
+        with self._draft_patch(), self._retrieval_patch():
+            staged = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(owner),
+                json={"to": ["sam.park@vertex.ai"], "instruction": "Say hello."},
+            )
+        self.assertEqual(staged.status_code, 200, staged.text)
+        draft_id = staged.json()["draft_id"]
+
+        # Settings are per-account: B still sees safe defaults.
+        settings_b = self.client.get(
+            "/api/mcp/settings", headers=self._headers(intruder)
+        )
+        self.assertEqual(settings_b.status_code, 200, settings_b.text)
+        self.assertEqual(settings_b.json()["send_policy"], "stage_only")
+        self.assertFalse(settings_b.json()["black_box_mode"])
+
+        # Account A's audit entries are invisible to B.
+        audit_a = self.client.get(
+            "/api/mcp/audit", headers=self._headers(owner)
+        ).json()["entries"]
+        self.assertTrue(audit_a)
+        audit_b = self.client.get(
+            "/api/mcp/audit", headers=self._headers(intruder)
+        ).json()["entries"]
+        self.assertEqual(audit_b, [])
+
+        # B cannot load A's draft through the workspace deep-link endpoint.
+        detail_b = self.client.get(
+            f"/api/draft/{draft_id}", headers=self._headers(intruder)
+        )
+        self.assertEqual(detail_b.status_code, 404, detail_b.text)
+        self.assert_no_leak(detail_b, "cross-account draft detail")
+
+        # B cannot tweak A's draft.
+        tweak_b = self.client.post(
+            "/api/mcp/tweak-draft",
+            headers=self._headers(intruder),
+            json={"draft_id": draft_id, "instruction": "Rewrite it."},
+        )
+        self.assertEqual(tweak_b.status_code, 404, tweak_b.text)
+        self.assertEqual(tweak_b.json()["error"], "DRAFT_NOT_FOUND")
+
+        # B cannot send A's draft, even in full_auto on A's account.
+        send_b = self.client.post(
+            "/api/mcp/send-draft",
+            headers=self._headers(intruder),
+            json={"draft_id": draft_id, "confirm_send": True},
+        )
+        self.assertEqual(send_b.status_code, 404, send_b.text)
+        self.assertEqual(send_b.json()["error"], "DRAFT_NOT_FOUND")
+        self.assertIsNotNone(
+            ProfileStore(self.settings.for_account(owner)).load_pending_draft(draft_id)
+        )
+
+
+class McpSendDraftTests(_McpTestBase, _LeakAssertions):
+    """POST /api/mcp/send-draft is gated by confirm_send and the send policy."""
+
+    def _stage_draft(self, account_id: str, to: list[str] | None = None) -> str:
+        self._seed_profile(account_id)
+        self._seed_contacts(account_id)
+        with self._draft_patch(), self._retrieval_patch():
+            response = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={
+                    "to": to or ["sam.park@vertex.ai"],
+                    "instruction": "Share the launch plan.",
+                    "subject_hint": "Launch plan",
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        return str(response.json()["draft_id"])
+
+    def _set_policy(self, account_id: str, **payload: Any) -> None:
+        response = self.client.patch(
+            "/api/mcp/settings",
+            headers=self._headers(account_id),
+            json=payload,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def _approve_patch(self, status: str = "SENT") -> Any:
+        """Patch the shared approve-and-learn pipeline; zero real sends."""
+
+        def _fake(learner_self: Any, request: Any) -> ApproveAndLearnResponse:
+            receipt = SendReceipt(
+                message_id="msg-1",
+                status="sent" if status == "SENT" else "failed",
+                error=None if status == "SENT" else "smtp down",
+            )
+            return ApproveAndLearnResponse(
+                status="SENT" if status == "SENT" else "FAILED",
+                receipt=receipt,
+                extracted_rules=[],
+                rule_scope="global",
+            )
+
+        return patch(
+            "backend.main.StyleLearner.approve_and_learn",
+            autospec=True,
+            side_effect=_fake,
+        )
+
+    def _post_send(self, account_id: str, payload: dict[str, Any]):
+        return self.client.post(
+            "/api/mcp/send-draft",
+            headers=self._headers(account_id),
+            json=payload,
+        )
+
+    def test_confirm_send_omitted_or_false_never_dispatches(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        draft_id = self._stage_draft(account_id)
+
+        for payload in (
+            {"draft_id": draft_id},
+            {"draft_id": draft_id, "confirm_send": False},
+        ):
+            with self._approve_patch() as mocked:
+                response = self._post_send(account_id, payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            mocked.assert_not_called()
+            body = response.json()
+            self.assertEqual(body["status"], "CONFIRMATION_REQUIRED")
+            self.assertEqual(body["draft_id"], draft_id)
+            self.assertEqual(body["send_policy"], "stage_only")
+            self.assertEqual(body["privacy_mode"], "standard")
+            self.assertEqual(
+                body["message"],
+                "Set confirm_send=true after explicit user approval.",
+            )
+            self.assertEqual(
+                body["workspace_url"],
+                f"http://127.0.0.1:8000/workspace?draft_id={draft_id}",
+            )
+
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["outcome"], "confirmation_required")
+        self.assertEqual(audit[0]["tool_name"], "send-draft")
+
+    def test_extra_fields_are_rejected_with_422(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        draft_id = self._stage_draft(account_id)
+
+        for extra in (
+            {"body": "Injected body"},
+            {"subject": "Injected subject"},
+            {"to": ["attacker@example.com"]},
+            {"cc": ["attacker@example.com"]},
+            {"bcc": ["attacker@example.com"]},
+        ):
+            with self._approve_patch() as mocked:
+                response = self._post_send(
+                    account_id,
+                    {"draft_id": draft_id, "confirm_send": True, **extra},
+                )
+            self.assertEqual(response.status_code, 422, response.text)
+            mocked.assert_not_called()
+
+    def test_stage_only_blocks_even_with_confirm_send_true(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        draft_id = self._stage_draft(account_id)
+
+        with self._approve_patch() as mocked:
+            response = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        mocked.assert_not_called()
+        body = response.json()
+        self.assertEqual(body["status"], "NEEDS_USER_APPROVAL")
+        self.assertEqual(body["send_policy"], "stage_only")
+        self.assertEqual(
+            body["message"],
+            "Account is in Stage-Only mode. Open workspace_url to review and send.",
+        )
+        self.assertEqual(
+            body["workspace_url"],
+            f"http://127.0.0.1:8000/workspace?draft_id={draft_id}",
+        )
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["outcome"], "needs_approval")
+        # The draft is still staged and untouched.
+        self.assertIsNotNone(
+            ProfileStore(self.settings.for_account(account_id)).load_pending_draft(
+                draft_id
+            )
+        )
+
+    def test_approved_contacts_sends_for_known_recipient(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="approved_contacts")
+        draft_id = self._stage_draft(account_id)
+
+        with self._approve_patch() as mocked:
+            response = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(mocked.call_count, 1)
+        sent_request = mocked.call_args.args[1]
+        self.assertEqual(sent_request.draft_id, draft_id)
+        self.assertEqual(sent_request.final_subject, "Launch plan")
+        self.assertEqual(
+            sent_request.final_body, "Hi Sam,\n\nDraft body.\n\nBest,\nAlex"
+        )
+        body = response.json()
+        self.assertEqual(body["status"], "SENT")
+        self.assertEqual(body["draft_id"], draft_id)
+        self.assertEqual(body["privacy_mode"], "standard")
+        self.assertFalse(body["redacted"])
+        self.assertTrue(body["sent_at"])
+        self.assertEqual(
+            body["receipt"],
+            {
+                "to": ["sam.park@vertex.ai"],
+                "cc": [],
+                "bcc": [],
+                "subject": "Launch plan",
+                "body": "Hi Sam,\n\nDraft body.\n\nBest,\nAlex",
+            },
+        )
+        self.assertEqual(
+            body["workspace_url"],
+            f"http://127.0.0.1:8000/workspace?draft_id={draft_id}",
+        )
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["tool_name"], "send-draft")
+        self.assertEqual(audit[0]["outcome"], "sent")
+        self.assertEqual(audit[0]["recipient_count"], 1)
+        self.assertEqual(audit[0]["privacy_mode"], "standard")
+        self.assertNotIn("Launch plan", json.dumps(audit))
+        self.assertNotIn("Draft body", json.dumps(audit))
+        self.assertNotIn("sam.park@vertex.ai", json.dumps(audit))
+
+    def test_approved_contacts_blocks_unknown_recipient(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="approved_contacts")
+        draft_id = self._stage_draft(account_id, to=["new.person@example.com"])
+
+        with self._approve_patch() as mocked:
+            response = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        mocked.assert_not_called()
+        body = response.json()
+        self.assertEqual(body["status"], "NEEDS_USER_APPROVAL")
+        self.assertEqual(body["send_policy"], "approved_contacts")
+        self.assertTrue(body["workspace_url"])
+        # Never reveal which contact is in the address book.
+        self.assertNotIn("new.person@example.com", response.text)
+        self.assertNotIn("sam.park@vertex.ai", response.text)
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["outcome"], "needs_approval")
+
+    def test_approved_contacts_blocks_unknown_cc_and_bcc_and_normalizes_case(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="approved_contacts")
+        self._seed_profile(account_id)
+        self._seed_contacts(account_id)
+
+        # Known To cannot smuggle an unknown Cc or Bcc.
+        for field in ("cc", "bcc"):
+            with self.subTest(field=field):
+                with self._draft_patch(), self._retrieval_patch():
+                    staged = self.client.post(
+                        "/api/mcp/draft-email",
+                        headers=self._headers(account_id),
+                        json={
+                            "to": ["sam.park@vertex.ai"],
+                            field: ["attacker@example.com"],
+                            "instruction": "Share notes.",
+                        },
+                    )
+                self.assertEqual(staged.status_code, 200, staged.text)
+                draft_id = staged.json()["draft_id"]
+                with self._approve_patch() as mocked:
+                    resp = self._post_send(
+                        account_id, {"draft_id": draft_id, "confirm_send": True}
+                    )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                mocked.assert_not_called()
+                self.assertEqual(resp.json()["status"], "NEEDS_USER_APPROVAL")
+                self.assertNotIn("attacker@example.com", resp.text)
+
+        # Mixed case + surrounding whitespace on the approved address still matches.
+        with self._draft_patch(), self._retrieval_patch():
+            staged_ws = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={"to": ["  SAM.PARK@VERTEX.AI  "], "instruction": "Hi."},
+            )
+        self.assertEqual(staged_ws.status_code, 200, staged_ws.text)
+        ws_draft_id = staged_ws.json()["draft_id"]
+        with self._approve_patch() as mocked:
+            resp = self._post_send(
+                account_id, {"draft_id": ws_draft_id, "confirm_send": True}
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(resp.json()["status"], "SENT")
+
+    def test_send_draft_never_double_sends_and_rejects_non_bool_confirm(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="full_auto")
+        draft_id = self._stage_draft(account_id)
+
+        # Non-boolean confirm_send values are rejected strictly.
+        for bad_value in ("true", "false", 1, "yes"):
+            with self._approve_patch() as mocked:
+                bad_resp = self._post_send(
+                    account_id, {"draft_id": draft_id, "confirm_send": bad_value}
+                )
+            self.assertEqual(bad_resp.status_code, 422, bad_resp.text)
+            mocked.assert_not_called()
+
+        # First send succeeds; second send sees DRAFT_NOT_FOUND and never re-dispatches.
+        with self._approve_patch() as mocked:
+            first = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+            second = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["status"], "SENT")
+        self.assertEqual(second.status_code, 404, second.text)
+        self.assertEqual(second.json()["error"], "DRAFT_NOT_FOUND")
+        self.assertEqual(mocked.call_count, 1)
+
+    def test_send_draft_blocks_concurrent_in_flight_send(self) -> None:
+        import backend.mcp_bridge as mcp_bridge
+
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="full_auto")
+        draft_id = self._stage_draft(account_id)
+        send_key = (str(self.settings.for_account(account_id).sqlite_path), draft_id)
+        mcp_bridge._SEND_IN_FLIGHT.add(send_key)
+        try:
+            with self._approve_patch() as mocked:
+                resp = self._post_send(
+                    account_id, {"draft_id": draft_id, "confirm_send": True}
+                )
+            self.assertEqual(resp.status_code, 409, resp.text)
+            self.assertEqual(resp.json()["error"], "SEND_IN_PROGRESS")
+            mocked.assert_not_called()
+        finally:
+            mcp_bridge._SEND_IN_FLIGHT.discard(send_key)
+
+    def test_full_auto_sends_and_returns_sent_receipt(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="full_auto")
+        draft_id = self._stage_draft(account_id)
+
+        with self._approve_patch() as mocked:
+            response = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(mocked.call_count, 1)
+        body = response.json()
+        self.assertEqual(body["status"], "SENT")
+        self.assertEqual(body["receipt"]["to"], ["sam.park@vertex.ai"])
+        self.assertEqual(body["receipt"]["subject"], "Launch plan")
+        self.assertTrue(body["sent_at"])
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["outcome"], "sent")
+
+    def test_full_auto_send_failure_returns_502_and_logs_blocked(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(account_id, send_policy="full_auto")
+        draft_id = self._stage_draft(account_id)
+
+        with self._approve_patch(status="FAILED"):
+            response = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json()["error"], "SEND_FAILED")
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertEqual(audit[0]["outcome"], "blocked")
+
+    def test_send_unknown_draft_returns_404(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        with self._approve_patch() as mocked:
+            response = self._post_send(
+                account_id, {"draft_id": "does-not-exist", "confirm_send": True}
+            )
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(response.json()["error"], "DRAFT_NOT_FOUND")
+        mocked.assert_not_called()
+
+    def test_black_box_strips_subject_and_body_across_mcp_responses(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._set_policy(
+            account_id, send_policy="full_auto", black_box_mode=True
+        )
+        connector = self._seed_inbox(account_id)
+
+        # draft-email
+        draft_id = self._stage_draft(account_id)
+        with self._draft_patch(), self._retrieval_patch():
+            email_resp = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={
+                    "to": ["sam.park@vertex.ai"],
+                    "instruction": "Share the launch plan.",
+                    "subject_hint": "Launch plan",
+                },
+            )
+        self.assertEqual(email_resp.status_code, 200, email_resp.text)
+        email_body = email_resp.json()
+        self.assertIsNone(email_body["subject"])
+        self.assertIsNone(email_body["body"])
+        self.assertTrue(email_body["redacted"])
+        self.assertEqual(email_body["privacy_mode"], "black_box")
+        self.assertIn("draft_id", email_body)
+        self.assertEqual(email_body["status"], "PENDING_REVIEW")
+        self.assertIn("explainability", email_body)
+        self.assertTrue(email_body["workspace_url"])
+        self.assertNotIn("Launch plan", email_resp.text)
+        self.assertNotIn("Draft body", email_resp.text)
+
+        # draft-reply
+        with patch(
+            "backend.main.get_connector_for_account", return_value=connector
+        ), self._draft_patch(), self._retrieval_patch():
+            reply_resp = self.client.post(
+                "/api/mcp/draft-reply",
+                headers=self._headers(account_id),
+                json={
+                    "thread_query": "sam.park board strategy",
+                    "instruction": "Say hello.",
+                },
+            )
+        self.assertEqual(reply_resp.status_code, 200, reply_resp.text)
+        reply_body = reply_resp.json()
+        self.assertIsNone(reply_body["subject"])
+        self.assertIsNone(reply_body["body"])
+        self.assertTrue(reply_body["redacted"])
+        self.assertEqual(reply_body["privacy_mode"], "black_box")
+        self.assertNotIn(PRIVATE_SUBJECT, reply_resp.text)
+        self.assert_no_leak(reply_resp, "black box reply")
+
+        # tweak-draft
+        with self._revise_patch(), self._retrieval_patch():
+            tweak_resp = self.client.post(
+                "/api/mcp/tweak-draft",
+                headers=self._headers(account_id),
+                json={"draft_id": draft_id, "instruction": "Make it shorter."},
+            )
+        self.assertEqual(tweak_resp.status_code, 200, tweak_resp.text)
+        tweak_body = tweak_resp.json()
+        self.assertIsNone(tweak_body["subject"])
+        self.assertIsNone(tweak_body["body"])
+        self.assertTrue(tweak_body["redacted"])
+        self.assertEqual(tweak_body["privacy_mode"], "black_box")
+        self.assertNotIn("Launch plan", tweak_resp.text)
+        self.assertNotIn("Revised body", tweak_resp.text)
+
+        # send-draft (SEND_FAILED error path leaks nothing in Black Box mode)
+        with self._approve_patch(status="FAILED"):
+            fail_resp = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+        self.assertEqual(fail_resp.status_code, 502, fail_resp.text)
+        self.assertEqual(fail_resp.json()["error"], "SEND_FAILED")
+        self.assertNotIn("Launch plan", fail_resp.text)
+        self.assertNotIn("Draft body", fail_resp.text)
+        self.assertNotIn("Revised body", fail_resp.text)
+        self.assertNotIn("sam.park@vertex.ai", fail_resp.text)
+
+        # send-draft (SENT receipt)
+        with self._approve_patch() as mocked:
+            send_resp = self._post_send(
+                account_id, {"draft_id": draft_id, "confirm_send": True}
+            )
+        self.assertEqual(send_resp.status_code, 200, send_resp.text)
+        mocked.assert_called_once()
+        send_body = send_resp.json()
+        self.assertEqual(send_body["status"], "SENT")
+        self.assertTrue(send_body["redacted"])
+        self.assertEqual(send_body["privacy_mode"], "black_box")
+        self.assertEqual(
+            send_body["receipt"],
+            {"recipient_count": 1, "subject": None, "body": None},
+        )
+        self.assertTrue(send_body["sent_at"])
+        self.assertTrue(send_body["workspace_url"])
+        self.assertNotIn("Launch plan", send_resp.text)
+        self.assertNotIn("Draft body", send_resp.text)
+        self.assertNotIn("sam.park@vertex.ai", send_resp.text)
+
+        audit = ProfileStore(self.settings.for_account(account_id)).list_mcp_audit()
+        self.assertTrue(audit)
+        self.assertTrue(all(row["privacy_mode"] == "black_box" for row in audit))
+
+    def test_status_label_falls_back_without_raw_email(self) -> None:
+        account_id = self._create_account("alpha@example.com", "   ")
+        response = self.client.post(
+            "/api/mcp/manage-draft",
+            headers=self._headers(account_id),
+            json={"action": "status"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        account = response.json()["accounts"][0]
+        self.assertEqual(account["label"], f"Gmail ({account_id[:6]})")
+        self.assertNotIn("alpha@example.com", response.text)
+
+
+class McpSettingsAndWorkspaceTests(_McpTestBase, _LeakAssertions):
+    """Account-scoped MCP settings, audit log, and the workspace draft deep link."""
+
+    def test_settings_defaults_are_safe(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        response = self.client.get(
+            "/api/mcp/settings", headers=self._headers(account_id)
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["send_policy"], "stage_only")
+        self.assertFalse(body["black_box_mode"])
+        self.assertTrue(body["updated_at"])
+
+    def test_settings_patch_persists(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        response = self.client.patch(
+            "/api/mcp/settings",
+            headers=self._headers(account_id),
+            json={"send_policy": "full_auto", "black_box_mode": True},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["send_policy"], "full_auto")
+        self.assertTrue(response.json()["black_box_mode"])
+
+        fetched = self.client.get(
+            "/api/mcp/settings", headers=self._headers(account_id)
+        ).json()
+        self.assertEqual(fetched["send_policy"], "full_auto")
+        self.assertTrue(fetched["black_box_mode"])
+
+    def test_settings_rejects_invalid_policy_and_extra_fields(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        invalid = self.client.patch(
+            "/api/mcp/settings",
+            headers=self._headers(account_id),
+            json={"send_policy": "yolo"},
+        )
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        extra = self.client.patch(
+            "/api/mcp/settings",
+            headers=self._headers(account_id),
+            json={"send_policy": "stage_only", "unexpected": True},
+        )
+        self.assertEqual(extra.status_code, 422, extra.text)
+
+    def test_workspace_draft_detail_loads_staged_draft(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._seed_profile(account_id)
+        self._seed_contacts(account_id)
+        with self._draft_patch(), self._retrieval_patch():
+            staged = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={
+                    "to": ["sam.park@vertex.ai"],
+                    "instruction": "Say hello.",
+                    "subject_hint": "Hello",
+                },
+            )
+        draft_id = staged.json()["draft_id"]
+
+        response = self.client.get(
+            f"/api/draft/{draft_id}", headers=self._headers(account_id)
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        # Local workspace endpoint (UI): returns the full draft for display.
+        body = response.json()
+        self.assertEqual(body["draft_id"], draft_id)
+        self.assertEqual(body["status"], "PENDING_REVIEW")
+        self.assertEqual(body["to"], ["sam.park@vertex.ai"])
+        self.assertEqual(body["subject"], "Hello")
+        self.assertIn("Draft body", body["body"])
+        self.assertEqual(body["audience_type"], "1on1_private")
+        self.assertIsInstance(body["resolution_meta"], dict)
+
+    def test_audit_log_records_tool_lifecycle_without_content(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        self._seed_profile(account_id)
+        self._seed_contacts(account_id)
+        with self._draft_patch(), self._retrieval_patch():
+            staged = self.client.post(
+                "/api/mcp/draft-email",
+                headers=self._headers(account_id),
+                json={
+                    "to": ["sam.park@vertex.ai"],
+                    "instruction": "Say hello.",
+                    "subject_hint": "Confidential subject",
+                },
+            )
+        draft_id = staged.json()["draft_id"]
+        with self._revise_patch(), self._retrieval_patch():
+            self.client.post(
+                "/api/mcp/tweak-draft",
+                headers=self._headers(account_id),
+                json={"draft_id": draft_id, "instruction": "Shorten it."},
+            )
+        self.client.post(
+            "/api/mcp/manage-draft",
+            headers=self._headers(account_id),
+            json={"action": "discard", "draft_id": draft_id},
+        )
+
+        response = self.client.get(
+            "/api/mcp/audit?limit=30", headers=self._headers(account_id)
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        entries = response.json()["entries"]
+        self.assertEqual(response.json()["count"], len(entries))
+        outcomes = [entry["outcome"] for entry in entries]
+        self.assertIn("staged", outcomes)
+        self.assertIn("tweaked", outcomes)
+        self.assertIn("discarded", outcomes)
+        self.assertEqual(entries[0]["outcome"], "discarded")
+        rendered = json.dumps(entries)
+        self.assertNotIn("Confidential subject", rendered)
+        self.assertNotIn("Draft body", rendered)
+        self.assertNotIn("Revised body", rendered)
+        self.assertNotIn("sam.park@vertex.ai", rendered)
+
+        bad_limit = self.client.get(
+            "/api/mcp/audit?limit=0", headers=self._headers(account_id)
+        )
+        self.assertEqual(bad_limit.status_code, 422, bad_limit.text)
+
 
 class McpServerHygieneTests(unittest.TestCase):
     """The stdio bridge must stay a thin, dependency-free HTTP client."""
@@ -1370,10 +2038,11 @@ class McpServerHygieneTests(unittest.TestCase):
             "proteus_draft_reply",
             "proteus_tweak_draft",
             "proteus_manage_draft",
+            "proteus_send_draft",
         ):
             self.assertTrue(callable(getattr(bridge, tool)), tool)
 
-    def test_bridge_exposes_exactly_four_tools(self) -> None:
+    def test_bridge_exposes_exactly_five_tools(self) -> None:
         import asyncio
 
         import mcp_server.proteus_mcp as bridge
@@ -1385,6 +2054,7 @@ class McpServerHygieneTests(unittest.TestCase):
                 "proteus_draft_email",
                 "proteus_draft_reply",
                 "proteus_manage_draft",
+                "proteus_send_draft",
                 "proteus_tweak_draft",
             ],
         )
@@ -1528,6 +2198,7 @@ class McpServerHygieneTests(unittest.TestCase):
                 bridge.proteus_draft_reply(thread_query="a", instruction="Hi.")
                 bridge.proteus_tweak_draft(draft_id="d1", instruction="Shorter.")
                 bridge.proteus_manage_draft(action="status")
+                bridge.proteus_send_draft(draft_id="d1", confirm_send=False)
             with patch.object(
                 bridge.httpx,
                 "post",
@@ -1535,6 +2206,29 @@ class McpServerHygieneTests(unittest.TestCase):
             ):
                 bridge.proteus_manage_draft(action="status")
         self.assertEqual(buf.getvalue(), "")
+
+    def test_bridge_send_draft_does_not_coerce_string_confirm_send(self) -> None:
+        import mcp_server.proteus_mcp as bridge
+
+        captured: dict[str, Any] = {}
+
+        class _Response:
+            status_code = 200
+
+            @staticmethod
+            def json() -> dict[str, Any]:
+                return {"status": "CONFIRMATION_REQUIRED"}
+
+        def _fake_post(url: str, **kwargs: Any) -> _Response:
+            captured["url"] = url
+            captured.update(kwargs)
+            return _Response()
+
+        with patch.object(bridge.httpx, "post", side_effect=_fake_post):
+            bridge.proteus_send_draft(draft_id="d1", confirm_send="false")  # type: ignore[arg-type]
+
+        self.assertEqual(captured["url"], "http://127.0.0.1:8000/api/mcp/send-draft")
+        self.assertIs(captured["json"]["confirm_send"], False)
 
     def test_bridge_tweak_forwards_recipients_and_respects_api_url(self) -> None:
         import mcp_server.proteus_mcp as bridge

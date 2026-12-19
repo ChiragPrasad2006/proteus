@@ -8,7 +8,13 @@ import { cn } from '@/lib/utils'
 import { useActiveAccount, useAppStore } from '@/stores/useAppStore'
 import { toast } from '@/stores/useToastStore'
 import { useWorkspaceUI } from '@/stores/useWorkspaceUI'
-import type { AudienceMode } from '@/types'
+import type { AudienceMode, McpSendPolicy, McpSettings } from '@/types'
+
+const MCP_POLICIES: { value: McpSendPolicy; label: string; copy: string }[] = [
+  { value: 'stage_only', label: 'Stage-Only', copy: 'Agents can stage and tweak drafts, but never send. You review and send from this workspace.' },
+  { value: 'approved_contacts', label: 'Approved Contacts', copy: 'Agents may send only when every recipient already has a sent-mail profile in this account. New contacts still need your approval.' },
+  { value: 'full_auto', label: 'Full Auto', copy: 'Agents may send any staged draft after an explicit confirmation. Use with care.' },
+]
 
 const AUDIENCE_TABS: { mode: AudienceMode; label: string; copy: string }[] = [
   { mode: '1on1_private', label: '1:1 Private', copy: 'One recipient, no copies. Proteus uses your personal voice for this relationship — your usual greeting, your exact sign-off, and the directness you normally use with them.' },
@@ -49,6 +55,9 @@ export function StyleProfile() {
   }
   const [editingRule, setEditingRule] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
+  const [mcpSettings, setMcpSettings] = useState<McpSettings | null>(null)
+  const [mcpLoadedFor, setMcpLoadedFor] = useState<string | null>(null)
+  const [mcpSaving, setMcpSaving] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -56,6 +65,16 @@ export function StyleProfile() {
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [open, setOpen])
+
+  // MCP agent controls are account-scoped server state: load on drawer open.
+  useEffect(() => {
+    if (!open || !accountId) return
+    let cancelled = false
+    api.mcpSettings(accountId)
+      .then((settings) => { if (!cancelled) { setMcpSettings(settings); setMcpLoadedFor(accountId) } })
+      .catch(() => { if (!cancelled) { setMcpSettings(null); setMcpLoadedFor(accountId) } })
+    return () => { cancelled = true }
+  }, [open, accountId])
 
   // Per-recipient rules are server state: fetch them once per drawer open.
   useEffect(() => {
@@ -70,7 +89,25 @@ export function StyleProfile() {
 
   if (!open) return null
 
+  // Never show a previous account's settings while the new fetch is in flight.
+  const activeMcp = mcpLoadedFor === accountId ? mcpSettings : null
+
   const close = () => setOpen(false)
+
+  const patchMcpSettings = async (patch: { send_policy?: McpSendPolicy; black_box_mode?: boolean }) => {
+    if (!accountId || mcpSaving) return
+    setMcpSaving(true)
+    try {
+      const next = await api.updateMcpSettings(patch, accountId)
+      setMcpSettings(next)
+      setMcpLoadedFor(accountId)
+      toast('MCP agent controls updated.')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not update MCP agent controls.', 'warning', 6000)
+    } finally {
+      setMcpSaving(false)
+    }
+  }
 
   const refreshProfile = async () => {
     if (!accountId) return
@@ -356,6 +393,48 @@ export function StyleProfile() {
                 ))}
               </div>
               <p className="mt-2.5 text-[13px] leading-relaxed text-ink-muted">{AUDIENCE_TABS.find((item) => item.mode === tab)?.copy}</p>
+            </section>
+
+            {/* MCP agent controls */}
+            <section>
+              <h3 className="font-mono text-[12px] uppercase tracking-[0.14em] text-ink-muted">MCP agent controls</h3>
+              <p className="mt-2 text-[13px] leading-relaxed text-ink-muted">Choose what external MCP agents may do with staged drafts for this account.</p>
+              <div className="mt-2.5">
+                <p className="font-mono text-[12px] text-ink-muted">Send policy</p>
+                <div className="mt-1.5 flex gap-1 rounded-card border border-ink-hairline p-1" role="radiogroup" aria-label="MCP send policy">
+                  {MCP_POLICIES.map((item) => (
+                    <button
+                      key={item.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={activeMcp?.send_policy === item.value}
+                      disabled={!activeMcp || mcpSaving}
+                      onClick={() => void patchMcpSettings({ send_policy: item.value })}
+                      className={cn('flex-1 rounded-[2px] px-2 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50', activeMcp?.send_policy === item.value ? 'bg-ink text-paper' : 'text-ink-muted hover:bg-ink/5')}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-[13px] leading-relaxed text-ink-muted">{MCP_POLICIES.find((item) => item.value === activeMcp?.send_policy)?.copy}</p>
+              </div>
+              <div className="mt-4 flex items-start justify-between gap-3 rounded-card border border-ink-hairline bg-white/30 p-3">
+                <div className="min-w-0">
+                  <p className="text-[13px] font-medium">Black Box Mode</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">Hide draft subject and body from external MCP agents (link-only handoff)</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(activeMcp?.black_box_mode)}
+                  aria-label="Black Box Mode"
+                  disabled={!activeMcp || mcpSaving}
+                  onClick={() => void patchMcpSettings({ black_box_mode: !activeMcp?.black_box_mode })}
+                  className={cn('relative mt-0.5 h-6 w-11 shrink-0 rounded-pill border transition-colors disabled:opacity-50', activeMcp?.black_box_mode ? 'border-ink bg-ink' : 'border-ink-hairline bg-paper')}
+                >
+                  <span className={cn('absolute top-1/2 h-4 w-4 -translate-y-1/2 rounded-pill transition-all', activeMcp?.black_box_mode ? 'left-[22px] bg-paper' : 'left-[3px] bg-ink/50')} aria-hidden />
+                </button>
+              </div>
             </section>
 
             {/* Export / reset */}

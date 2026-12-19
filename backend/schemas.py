@@ -470,6 +470,56 @@ class DraftDeleteResponse(StrictModel):
     draft_id: str
 
 
+class StagedDraftDetailResponse(StrictModel):
+    """A pending draft loaded directly by id (for /workspace?draft_id=<id>)."""
+
+    draft_id: str
+    status: str = "PENDING_REVIEW"
+    to: list[str] = Field(default_factory=list)
+    cc: list[str] = Field(default_factory=list)
+    bcc: list[str] = Field(default_factory=list)
+    subject: str = ""
+    body: str = ""
+    audience_type: AudienceMode = "1on1_private"
+    resolution_meta: dict[str, Any] = Field(default_factory=dict)
+    model_used: str = ""
+    review_reason: str = ""
+
+
+class McpSettingsResponse(StrictModel):
+    """Account-scoped MCP send policy and Black Box flag."""
+
+    send_policy: Literal["stage_only", "approved_contacts", "full_auto"] = "stage_only"
+    black_box_mode: bool = False
+    updated_at: str = ""
+
+
+class McpSettingsUpdateRequest(StrictModel):
+    """Partial update for MCP settings; unknown fields are rejected."""
+
+    send_policy: Literal["stage_only", "approved_contacts", "full_auto"] | None = None
+    black_box_mode: bool | None = None
+
+
+class McpAuditEntry(StrictModel):
+    """One content-free MCP audit row."""
+
+    id: int
+    timestamp: str
+    tool_name: str
+    draft_id: str = ""
+    action: str = ""
+    outcome: str
+    audience_type: str = "1on1_private"
+    recipient_count: int = 0
+    privacy_mode: str = "standard"
+
+
+class McpAuditListResponse(StrictModel):
+    entries: list[McpAuditEntry] = Field(default_factory=list)
+    count: int = 0
+
+
 class ChatSessionListResponse(StrictModel):
     sessions: list[ChatSessionSummary] = Field(default_factory=list)
 
