@@ -65,6 +65,7 @@ from backend.generation import (
 )
 from backend.connectors.gmail_connector import GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE
 from backend.ingestion.initial_sync import start_initial_sync
+from backend.mcp_bridge import create_mcp_router
 from backend.processing import clean_raw_email, compute_stylometry
 from backend.profiler import ProfilerUnavailable, QwenStyleProfiler
 from backend.retrieval import LanceDBVectorStore, LocalEmbedder
@@ -2181,6 +2182,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "in_reply_to": in_reply_to,
             "references": references,
         }
+
+    # --- Phase 1 Privacy-Enclave MCP bridge (read-safe, staging-only) -------
+    # Mounted after the shared pipeline and reply helpers so the MCP surface
+    # reuses the exact same account scoping, retrieval, resolution, reply
+    # envelope, and drafting code as the UI without duplicating them.
+    app.include_router(
+        create_mcp_router(
+            resolve_account=_resolve_account,
+            account_manager=account_manager,
+            runtime_settings=runtime_settings,
+            build_resolution_context=_build_resolution_context,
+            revise_staged_draft=_revise_staged_draft,
+            fallback_draft=_fallback_draft,
+            first_name_from_email=_first_name_from_email,
+            build_incoming_thread_context=_build_incoming_thread_context,
+            resolve_reply_targets=_resolve_reply_targets,
+            inbox_connector_for_account=_inbox_connector_for_account,
+        )
+    )
 
     @app.get("/api/inbox/threads", response_model=InboxThreadListResponse)
     def list_inbox_threads(
