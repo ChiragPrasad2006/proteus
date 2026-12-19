@@ -270,7 +270,7 @@ def start_initial_sync(
 
         if not background:
             # Release lock before running synchronously to avoid re-entrancy issues.
-            pass
+            _ACTIVE_SYNCS[account_id] = threading.current_thread()
         else:
             thread = threading.Thread(
                 target=_run_initial_sync,

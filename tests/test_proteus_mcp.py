@@ -1456,6 +1456,49 @@ class McpSendDraftTests(_McpTestBase, _LeakAssertions):
             json=payload,
         )
 
+    def test_approved_envelope_cannot_change_before_dispatch(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        draft_id = self._stage_draft(account_id)
+        self._set_policy(account_id, send_policy="approved_contacts")
+        load = ProfileStore.load_pending_draft
+        reads = 0
+
+        def reload(store, key):
+            nonlocal reads
+            reads += 1
+            draft = load(store, key)
+            if reads > 1:
+                draft["request"]["bcc"] = ["unapproved@example.com"]
+            return draft
+
+        with patch.object(ProfileStore, "load_pending_draft", reload), patch(
+            "backend.automation.dispatcher.Dispatcher.connector_for_provider"
+        ) as connector:
+            connector.return_value.send_email.side_effect = RuntimeError("offline")
+            response = self._post_send(account_id, {"draft_id": draft_id, "confirm_send": True})
+        self.assertEqual(reads, 2)
+        connector.return_value.send_email.assert_not_called()
+        self.assertEqual(response.status_code, 502)
+
+    def test_mcp_errors_do_not_reflect_input(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        for black_box in (True, False):
+            self._set_policy(account_id, black_box_mode=black_box)
+            for tool in ("draft-email", "draft-reply", "tweak-draft", "manage-draft", "send-draft"):
+                with self.subTest(tool=tool, black_box=black_box):
+                    response = self.client.post(
+                        "/api/mcp/" + tool, headers=self._headers(account_id),
+                        json={"private": PRIVATE_BODY},
+                    )
+                    self.assertEqual(response.status_code, 422)
+                    self.assert_no_leak(response, tool)
+
+    def test_status_hides_address_inside_label(self) -> None:
+        self._create_account("alpha@example.com", "Alpha <alpha@example.com>")
+        response = self.client.post("/api/mcp/manage-draft", json={"action": "status"})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("alpha@example.com", response.text)
+
     def test_confirm_send_omitted_or_false_never_dispatches(self) -> None:
         account_id = self._create_account("alpha@example.com")
         draft_id = self._stage_draft(account_id)
@@ -1744,6 +1787,39 @@ class McpSendDraftTests(_McpTestBase, _LeakAssertions):
         self.assertEqual(response.json()["error"], "DRAFT_NOT_FOUND")
         mocked.assert_not_called()
 
+    def test_reply_subject_stays_local_through_tweak_and_receipt(self) -> None:
+        account_id = self._create_account("alpha@example.com")
+        store = self._seed_profile(account_id)
+        self._set_policy(account_id, send_policy="full_auto")
+        connector = self._seed_inbox(account_id)
+        headers = self._headers(account_id)
+        with patch("backend.main.get_connector_for_account", return_value=connector), \
+                self._draft_patch(), self._retrieval_patch():
+            reply = self.client.post(
+                "/api/mcp/draft-reply", headers=headers,
+                json={"thread_query": "sam.park board strategy", "instruction": "Confirm."},
+            )
+        draft_id = reply.json()["draft_id"]
+        original = store.load_pending_draft(draft_id)["request"]["subject"]
+        with patch(
+            "backend.main.QwenDrafter.revise_email_draft",
+            return_value={"subject": original, "body": "Confirmed."},
+        ), self._retrieval_patch():
+            tweak = self.client.post(
+                "/api/mcp/tweak-draft", headers=headers,
+                json={"draft_id": draft_id, "instruction": "Shorter."},
+            )
+        self.assertIn(PRIVATE_SUBJECT, store.load_pending_draft(draft_id)["request"]["subject"])
+        with self._approve_patch() as approve:
+            sent = self._post_send(account_id, {"draft_id": draft_id, "confirm_send": True})
+        self.assertIn(PRIVATE_SUBJECT, approve.call_args.args[1].final_subject)
+        for step, response in (("reply", reply), ("tweak", tweak), ("sent", sent)):
+            with self.subTest(step=step):
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(PRIVATE_SUBJECT, response.text)
+                data = response.json()
+                self.assertTrue(data.get("receipt", data)["subject"].startswith("Re:"))
+
     def test_black_box_strips_subject_and_body_across_mcp_responses(self) -> None:
         account_id = self._create_account("alpha@example.com")
         self._set_policy(
@@ -1812,6 +1888,10 @@ class McpSendDraftTests(_McpTestBase, _LeakAssertions):
         self.assertEqual(tweak_body["privacy_mode"], "black_box")
         self.assertNotIn("Launch plan", tweak_resp.text)
         self.assertNotIn("Revised body", tweak_resp.text)
+        for tool, data in (("email", email_body), ("reply", reply_body), ("tweak", tweak_body)):
+            with self.subTest(tool=tool):
+                for field in ("to", "cc", "bcc"):
+                    self.assertEqual(data[field], [])
 
         # send-draft (SEND_FAILED error path leaks nothing in Black Box mode)
         with self._approve_patch(status="FAILED"):
@@ -2026,7 +2106,7 @@ class McpServerHygieneTests(unittest.TestCase):
         imported = self._imported_modules()
         self.assertIn("httpx", imported)
         self.assertIn("mcp", imported)
-        allowed = {"__future__", "logging", "os", "sys", "typing", "httpx", "mcp"}
+        allowed = {"__future__", "logging", "os", "sys", "typing", "httpx", "mcp", "pydantic"}
         self.assertLessEqual(imported, allowed, f"unexpected imports: {imported - allowed}")
 
     def test_bridge_module_imports_cleanly(self) -> None:
@@ -2062,8 +2142,7 @@ class McpServerHygieneTests(unittest.TestCase):
     def test_backend_offline_returns_friendly_error(self) -> None:
         import mcp_server.proteus_mcp as bridge
 
-        # Point the bridge at a port nothing is listening on.
-        with patch.dict(os.environ, {"PROTEUS_API_URL": "http://127.0.0.1:9"}):
+        with patch.object(bridge.httpx, "post", side_effect=bridge.httpx.ConnectError("offline")):
             result = bridge.proteus_draft_email(
                 to=["sam@example.com"], instruction="Say hello."
             )
@@ -2206,6 +2285,24 @@ class McpServerHygieneTests(unittest.TestCase):
             ):
                 bridge.proteus_manage_draft(action="status")
         self.assertEqual(buf.getvalue(), "")
+
+    def test_sdk_requires_literal_true_for_confirmation(self) -> None:
+        import asyncio
+        import mcp_server.proteus_mcp as bridge
+
+        for value in ("true", 1, True):
+            with self.subTest(value=value), patch.object(bridge, "_request", return_value={}) as post:
+                try:
+                    asyncio.run(bridge.mcp.call_tool(
+                        "proteus_send_draft", {"draft_id": "d1", "confirm_send": value}
+                    ))
+                except Exception as exc:
+                    self.assertEqual(type(exc).__name__, "ToolError")
+                    self.assertIsNot(value, True)
+                if post.called:
+                    self.assertIs(post.call_args.args[1]["confirm_send"], value is True)
+                elif value is True:
+                    self.fail("explicit confirmation was lost")
 
     def test_bridge_send_draft_does_not_coerce_string_confirm_send(self) -> None:
         import mcp_server.proteus_mcp as bridge

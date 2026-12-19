@@ -36,7 +36,10 @@ Retire any conflicting older rule when adding a new one."""
         """
         # Load pending draft
         pending = self.store.load_pending_draft(request.draft_id)
-        if not pending:
+        if not pending or (
+            request._checked_envelope is not None
+            and pending["request"] != request._checked_envelope
+        ):
             return ApproveAndLearnResponse(
                 status="FAILED",
                 extracted_rules=[],

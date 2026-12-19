@@ -9,6 +9,7 @@ import imaplib
 import mailbox
 import re
 import smtplib
+import ssl
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
@@ -348,7 +349,7 @@ class ImapConnector(BaseEmailConnector):
         if not all((self.host, self.username, self.password)):
             raise ConnectorError("IMAP host, username, and password are required.")
         try:
-            with imaplib.IMAP4_SSL(self.host, self.port) as client:
+            with imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.username, self.password)
             return {"ok": True, "provider": "imap", "host": self.host}
         except (imaplib.IMAP4.error, OSError) as exc:
@@ -359,7 +360,7 @@ class ImapConnector(BaseEmailConnector):
         if not all((self.host, self.username, self.password)):
             raise ConnectorError("IMAP host, username, and password are required.")
         try:
-            with imaplib.IMAP4_SSL(self.host, self.port) as client:
+            with imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.username, self.password)
                 status, _ = client.select(self.folder, readonly=True)
                 if status != "OK":
@@ -384,7 +385,7 @@ class ImapConnector(BaseEmailConnector):
         if not all((self.host, self.username, self.password)):
             raise ConnectorError("IMAP host, username, and password are required.")
         try:
-            with imaplib.IMAP4_SSL(self.host, self.port) as client:
+            with imaplib.IMAP4_SSL(self.host, self.port, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.username, self.password)
                 status, _ = client.select("INBOX", readonly=True)
                 if status != "OK":
@@ -465,7 +466,7 @@ class ImapConnector(BaseEmailConnector):
 
         try:
             with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
-                server.starttls()
+                server.starttls(context=ssl.create_default_context())
                 server.login(self.username, self.password)
                 all_recipients = payload.to + payload.cc + payload.bcc
                 server.send_message(msg, from_addr=self.username, to_addrs=all_recipients)

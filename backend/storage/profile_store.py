@@ -779,32 +779,22 @@ class ProfileStore:
         black_box_mode: bool | None = None,
     ) -> dict[str, Any]:
         """Update this account's MCP settings and return the new values."""
-        current = self.get_mcp_settings()
-        if send_policy is not None:
-            if send_policy not in self.MCP_SEND_POLICIES:
-                raise ValueError(f"Unsupported send_policy: {send_policy!r}")
-            current["send_policy"] = send_policy
-        if black_box_mode is not None:
-            current["black_box_mode"] = bool(black_box_mode)
-        now = datetime.now(timezone.utc).isoformat()
+        if send_policy is not None and send_policy not in self.MCP_SEND_POLICIES:
+            raise ValueError(f"Unsupported send_policy: {send_policy!r}")
+        mode = None if black_box_mode is None else int(bool(black_box_mode))
         with sqlite3.connect(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO mcp_settings (id, send_policy, black_box_mode, updated_at)
-                VALUES (1, ?, ?, ?)
+                VALUES (1, COALESCE(?, 'stage_only'), COALESCE(?, 0), ?)
                 ON CONFLICT(id) DO UPDATE SET
-                    send_policy = excluded.send_policy,
-                    black_box_mode = excluded.black_box_mode,
+                    send_policy = COALESCE(?, mcp_settings.send_policy),
+                    black_box_mode = COALESCE(?, mcp_settings.black_box_mode),
                     updated_at = excluded.updated_at
                 """,
-                (
-                    current["send_policy"],
-                    1 if current["black_box_mode"] else 0,
-                    now,
-                ),
+                (send_policy, mode, datetime.now(timezone.utc).isoformat(), send_policy, mode),
             )
-        current["updated_at"] = now
-        return current
+        return self.get_mcp_settings()
 
     def record_mcp_audit(
         self,

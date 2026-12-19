@@ -181,11 +181,17 @@ def refresh_outlook_token(config: dict[str, Any], refresh_token: str) -> dict[st
         data = resp.json()
     except Exception as exc:
         raise ConnectorError(f"Microsoft OAuth token refresh failed: {exc}") from exc
-    if "access_token" not in data:
-        raise ConnectorError(f"Microsoft OAuth refresh missing access_token: {data.get('error_description', data)}")
-    if "refresh_token" not in data:
+    if not isinstance(data, dict) or not isinstance(data.get("access_token"), str) or not data["access_token"].strip():
+        raise ConnectorError("OAuth refresh returned no usable access token.")
+    if not isinstance(data.get("refresh_token"), str) or not data["refresh_token"].strip():
         data["refresh_token"] = refresh_token
-    data["expires_at"] = time.time() + int(data.get("expires_in", 3600))
+    try:
+        lifetime = int(data.get("expires_in", 3600))
+        if lifetime <= 0:
+            raise ValueError
+        data["expires_at"] = time.time() + lifetime
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ConnectorError("OAuth refresh returned an invalid expiry.") from exc
     return data
 
 

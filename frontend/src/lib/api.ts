@@ -517,7 +517,7 @@ export const api = {
 
   googleAuthStatus: () => request<GoogleOAuthCredentialsStatus>('/auth/google/status'),
 
-  googleAuthStart: () => request<{ auth_url: string; state: string; redirect_uri: string }>('/auth/google/start', { method: 'POST' }),
+  googleAuthStart: (accountId?: string) => request<{ auth_url: string; state: string; redirect_uri: string }>(`/auth/google/start${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`, { method: 'POST' }),
 
   googleAuthUploadCredentials: (clientSecretJson: string) =>
     request<GoogleOAuthCredentialsStatus>('/auth/google/upload-credentials', {
@@ -536,8 +536,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  outlookAuthStart: () =>
-    request<{ auth_url: string; state: string; redirect_uri: string }>('/auth/outlook/start', { method: 'POST' }),
+  outlookAuthStart: (accountId?: string) =>
+    request<{ auth_url: string; state: string; redirect_uri: string }>(`/auth/outlook/start${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`, { method: 'POST' }),
 
   /* ── Zoho Mail (App Password + OAuth2) ────────────────────────────────── */
 
@@ -561,8 +561,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  zohoAuthStart: () =>
-    request<{ auth_url: string; state: string; redirect_uri: string }>('/auth/zoho/start', { method: 'POST' }),
+  zohoAuthStart: (accountId?: string) =>
+    request<{ auth_url: string; state: string; redirect_uri: string }>(`/auth/zoho/start${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`, { method: 'POST' }),
 
   /* ── Contacts ──────────────────────────────────────────────────────────── */
 

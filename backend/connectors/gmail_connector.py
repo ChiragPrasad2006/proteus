@@ -13,6 +13,7 @@ from typing import Any
 
 from backend.connectors.base import BaseEmailConnector, ConnectorError
 from backend.connectors.imap_mbox import html_to_plain_text
+from backend.storage.secret_vault import protect_secret, reveal_secret
 from backend.schemas import OutboundEmailRequest, RawSentEmail, SendReceipt
 
 # --- OAuth2 scope sets -----------------------------------------------------
@@ -76,6 +77,14 @@ def _parse_references(header_val: str) -> list[str]:
     return bracketed if bracketed else [tok.strip() for tok in header_val.split() if tok.strip()]
 
 
+def load_gmail_token(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8").strip()
+    # Legacy JSON is migrated on the next successful credential write.
+    if not raw.startswith("{"):
+        raw = reveal_secret(raw, path.parent.parent)
+    return json.loads(raw)
+
+
 class GmailConnector(BaseEmailConnector):
     """Reads Gmail ``in:sent`` / INBOX threads and sends mail via Google's OAuth2 desktop flow."""
 
@@ -89,10 +98,10 @@ class GmailConnector(BaseEmailConnector):
         if not self.token_file.exists():
             return False
         try:
-            token_data = json.loads(self.token_file.read_text(encoding="utf-8"))
+            token_data = load_gmail_token(self.token_file)
             stored = token_data.get("scopes") or token_data.get("granted_scopes") or self.scopes
             return GMAIL_READONLY_SCOPE in (stored or [])
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RuntimeError):
             return False
 
     # --- OAuth2 desktop flow -------------------------------------------------
@@ -106,16 +115,16 @@ class GmailConnector(BaseEmailConnector):
             ) from exc
         if not self.client_secrets_file.exists():
             raise ConnectorError(f"Gmail client secrets file not found at {self.client_secrets_file}.")
-        flow = Flow.from_client_secrets_file(
-            str(self.client_secrets_file),
-            scopes=scopes or self.scopes,
-            redirect_uri=redirect_uri,
-        )
         try:
-            flow.autogenerate_code_verifier = True  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        return flow
+            raw = self.client_secrets_file.read_text(encoding="utf-8").strip()
+            if not raw.startswith("{"):
+                raw = reveal_secret(raw, self.client_secrets_file.parent)
+            return Flow.from_client_config(
+                json.loads(raw), scopes=scopes or self.scopes, redirect_uri=redirect_uri,
+                autogenerate_code_verifier=True,
+            )
+        except Exception as exc:
+            raise ConnectorError("Cannot open the Google OAuth client. Upload client_secret.json again.") from exc
 
     def authorization_url(
         self,
@@ -126,23 +135,20 @@ class GmailConnector(BaseEmailConnector):
         flow = self.create_flow(redirect_uri=redirect_uri, scopes=scopes)
         url, returned_state = flow.authorization_url(
             access_type="offline",
-            include_granted_scopes="true",
+            include_granted_scopes="false",
             prompt="consent",
             state=state,
         )
         return flow, url, returned_state
 
     def exchange_code(self, flow, code: str, redirect_uri: str | None = None):
-        if redirect_uri:
-            try:
-                flow.redirect_uri = redirect_uri
-            except Exception:
-                pass
         try:
+            if redirect_uri:
+                flow.redirect_uri = redirect_uri
             flow.fetch_token(code=code)
+            return flow.credentials
         except Exception as exc:
-            raise ConnectorError(f"Failed to exchange Google authorization code: {exc}") from exc
-        return flow.credentials
+            raise ConnectorError("Failed to exchange Google authorization code.") from exc
 
     def fetch_user_info(self, credentials) -> dict[str, Any]:
         import httpx
@@ -164,7 +170,7 @@ class GmailConnector(BaseEmailConnector):
     def save_credentials(self, credentials, token_file: Path | None = None) -> Path:
         path = Path(token_file or self.token_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(credentials.to_json(), encoding="utf-8")
+        path.write_text(protect_secret(credentials.to_json(), path.parent.parent), encoding="utf-8")
         return path
 
     def _get_credentials(self, require_send: bool = False):
@@ -180,17 +186,17 @@ class GmailConnector(BaseEmailConnector):
             stored_scopes: list[str] = []
             if require_send:
                 try:
-                    token_data = json.loads(self.token_file.read_text(encoding="utf-8"))
+                    token_data = load_gmail_token(self.token_file)
                     stored_scopes = token_data.get("scopes") or token_data.get("granted_scopes") or []
-                except (OSError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     raise ConnectorError("Stored Gmail OAuth token could not be read.") from exc
                 if GMAIL_SEND_SCOPE not in stored_scopes:
                     raise ConnectorError(
                         "Stored Gmail OAuth token lacks gmail.send; unlock this Gmail account with its App Password to send."
                     )
-                credentials = Credentials.from_authorized_user_file(str(self.token_file))
+                credentials = Credentials.from_authorized_user_info(token_data)
             else:
-                credentials = Credentials.from_authorized_user_file(str(self.token_file), self.scopes)
+                credentials = Credentials.from_authorized_user_info(load_gmail_token(self.token_file), self.scopes)
 
         if require_send and credentials is None:
             raise ConnectorError(
@@ -205,8 +211,7 @@ class GmailConnector(BaseEmailConnector):
                 raise ConnectorError("Gmail client_secrets_file is required for the desktop OAuth flow.")
             flow = InstalledAppFlow.from_client_secrets_file(str(self.client_secrets_file), self.scopes)
             credentials = flow.run_local_server(port=0)
-        self.token_file.parent.mkdir(parents=True, exist_ok=True)
-        self.token_file.write_text(credentials.to_json(), encoding="utf-8")
+        self.save_credentials(credentials)
         return credentials
 
     def _build_service(self, require_send: bool = False):

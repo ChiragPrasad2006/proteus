@@ -10,7 +10,7 @@ from backend.auth.zoho_oauth import load_zoho_tokens
 from backend.config import Settings
 from backend.connectors.base import BaseEmailConnector, ConnectorError
 from backend.connectors.gmail_app_password import GmailAppPasswordConnector
-from backend.connectors.gmail_connector import GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE, GmailConnector
+from backend.connectors.gmail_connector import GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE, GmailConnector, load_gmail_token
 from backend.connectors.outlook_connector import OutlookGraphConnector
 from backend.connectors.zoho_connector import ZohoMailConnector, ZohoOAuthConnector
 from backend.storage.account_manager import AccountManager
@@ -76,8 +76,8 @@ def get_connector_for_account(
     # Default: Gmail (App Password preferred for send, OAuth with readonly preferred for inbox)
     app_password_file = acc_settings.local_user_data_dir / "app_password.bin"
     token_candidates = (
-        acc_settings.oauth_token_dir / "google_identity.json",
         acc_settings.oauth_token_dir / "gmail_token.json",
+        acc_settings.oauth_token_dir / "google_identity.json",
     )
 
     def _gmail_oauth_with_scope(required_scope: str) -> GmailConnector | None:
@@ -85,8 +85,8 @@ def get_connector_for_account(
             if not token_file.is_file():
                 continue
             try:
-                token_data = json.loads(token_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                token_data = load_gmail_token(token_file)
+            except (OSError, ValueError, RuntimeError):
                 continue
             scopes = token_data.get("scopes") or token_data.get("granted_scopes") or []
             if isinstance(scopes, list) and required_scope in scopes:

@@ -50,7 +50,7 @@ export function ProviderPillBar({
   )
 }
 
-export function OutlookSetupPanel() {
+export function OutlookSetupPanel({ accountId }: { accountId?: string }) {
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
   const [tenantId, setTenantId] = useState('common')
@@ -80,7 +80,7 @@ export function OutlookSetupPanel() {
         client_secret: clientSecret.trim(),
         tenant_id: tenantId.trim() || 'common',
       })
-      const res = await api.outlookAuthStart()
+      const res = await api.outlookAuthStart(accountId)
       window.location.assign(res.auth_url)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start Microsoft sign-in.')
@@ -259,7 +259,7 @@ export function ZohoSetupPanel({
         client_secret: oauthClientSecret.trim(),
         region,
       })
-      const res = await api.zohoAuthStart()
+      const res = await api.zohoAuthStart(accountId)
       window.location.assign(res.auth_url)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start Zoho OAuth.')

@@ -30,6 +30,7 @@ import sys
 from typing import Any
 
 import httpx
+from pydantic import StrictBool
 
 try:  # mcp >= 2.0 renamed FastMCP -> MCPServer
     from mcp.server.mcpserver import MCPServer as _McpServer
@@ -269,7 +270,7 @@ def proteus_manage_draft(
 @mcp.tool()
 def proteus_send_draft(
     draft_id: str,
-    confirm_send: bool = False,
+    confirm_send: StrictBool = False,
     account_id: str | None = None,
 ) -> dict[str, Any]:
     """Send an already-staged draft, subject to the account's send policy.

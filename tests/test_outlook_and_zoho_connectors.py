@@ -282,7 +282,7 @@ class TestZohoMailConnector(unittest.TestCase):
         raw_sent_bytes = raw_sent.as_bytes()
 
         class FakeIMAP:
-            def __init__(self, host: str, port: int) -> None:
+            def __init__(self, host: str, port: int, **kwargs) -> None:
                 imap_hosts_tried.append(host)
                 self.host = host
             def __enter__(self): return self
@@ -300,7 +300,7 @@ class TestZohoMailConnector(unittest.TestCase):
                 return ("OK", [(b"1 (BODY[] {100})", raw_sent_bytes)])
 
         class FakeSMTP:
-            def __init__(self, host: str, port: int) -> None:
+            def __init__(self, host: str, port: int, **kwargs) -> None:
                 smtp_hosts_tried.append(host)
                 self.host = host
             def __enter__(self): return self
@@ -350,7 +350,7 @@ class TestZohoMailConnector(unittest.TestCase):
         sent_messages: list[EmailMessage] = []
 
         class FakeIMAP:
-            def __init__(self, host: str, port: int) -> None: pass
+            def __init__(self, host: str, port: int, **kwargs) -> None: pass
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def login(self, user: str, pwd: str) -> None: pass
@@ -364,7 +364,7 @@ class TestZohoMailConnector(unittest.TestCase):
                 return ("OK", [(b"1 (BODY[] {100})", msg1.as_bytes())])
 
         class FakeSMTP:
-            def __init__(self, host: str, port: int) -> None: pass
+            def __init__(self, host: str, port: int, **kwargs) -> None: pass
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def login(self, user: str, pwd: str) -> None: pass
@@ -397,7 +397,7 @@ class TestZohoMailConnector(unittest.TestCase):
 
         # 1. IMAP Access disabled
         class ImapDisabledFake:
-            def __init__(self, host: str, port: int) -> None: pass
+            def __init__(self, host: str, port: int, **kwargs) -> None: pass
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def login(self, user: str, pwd: str) -> None:
@@ -416,7 +416,7 @@ class TestZohoMailConnector(unittest.TestCase):
 
         # 2. Auth failed (bad password / not an App-Specific Password)
         class AuthFailedFake:
-            def __init__(self, host: str, port: int) -> None: pass
+            def __init__(self, host: str, port: int, **kwargs) -> None: pass
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def login(self, user: str, pwd: str) -> None:
@@ -435,7 +435,7 @@ class TestZohoMailConnector(unittest.TestCase):
 
         # 3. Host / region unreachable
         class UnreachableFake:
-            def __init__(self, host: str, port: int) -> None:
+            def __init__(self, host: str, port: int, **kwargs) -> None:
                 raise OSError("timed out connecting to Zoho")
 
         with patch("backend.connectors.zoho_connector.imaplib.IMAP4_SSL", UnreachableFake):

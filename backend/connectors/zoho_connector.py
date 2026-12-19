@@ -5,6 +5,7 @@ from __future__ import annotations
 import email
 import imaplib
 import smtplib
+import ssl
 import time
 from email.message import EmailMessage
 from email.policy import default
@@ -134,16 +135,16 @@ class ZohoMailConnector(BaseEmailConnector):
             raise ConnectorError("A Zoho App-Specific Password is required.")
 
     def _try_imap_login(self, host: str) -> None:
-        with imaplib.IMAP4_SSL(host, self.imap_port) as client:
+        with imaplib.IMAP4_SSL(host, self.imap_port, ssl_context=ssl.create_default_context()) as client:
             client.login(self.email, self.app_password)
 
     def _try_smtp_login(self, host: str) -> None:
         if self.smtp_port == 465:
-            with smtplib.SMTP_SSL(host, self.smtp_port) as client:
+            with smtplib.SMTP_SSL(host, self.smtp_port, context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
         else:
             with smtplib.SMTP(host, self.smtp_port) as client:
-                client.starttls()
+                client.starttls(context=ssl.create_default_context())
                 client.login(self.email, self.app_password)
 
     def test_connection(self) -> dict[str, Any]:
@@ -218,7 +219,7 @@ class ZohoMailConnector(BaseEmailConnector):
     def fetch_sent_emails(self, limit: int = 200) -> list[RawSentEmail]:
         self._validate_inputs()
         try:
-            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port) as client:
+            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
                 self._sent_folder(client)
                 status, data = client.search(None, "ALL")
@@ -308,12 +309,12 @@ class ZohoMailConnector(BaseEmailConnector):
         try:
             all_recipients = req.to + req.cc + req.bcc
             if self.smtp_port == 465:
-                with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port) as client:
+                with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=ssl.create_default_context()) as client:
                     client.login(self.email, self.app_password)
                     client.send_message(msg, from_addr=self.email, to_addrs=all_recipients)
             else:
                 with smtplib.SMTP(self.smtp_host, self.smtp_port) as client:
-                    client.starttls()
+                    client.starttls(context=ssl.create_default_context())
                     client.login(self.email, self.app_password)
                     client.send_message(msg, from_addr=self.email, to_addrs=all_recipients)
             return SendReceipt(message_id=msg["Message-ID"], thread_id=req.thread_id, status="sent")

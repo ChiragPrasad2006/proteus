@@ -38,7 +38,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\backend\*"; DestDir: "{app}\backend"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__\*;*.pyc"
+Source: "..\backend\*.py"; DestDir: "{app}\backend"; Flags: ignoreversion recursesubdirs; Excludes: "__pycache__\*"
+Source: "..\backend\fixtures\demo_sent_emails.json"; DestDir: "{app}\backend\fixtures"; Flags: ignoreversion
 Source: "..\frontend\dist\*"; DestDir: "{app}\frontend\dist"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\mcp_server\SKILL.md"; DestDir: "{app}\mcp_server"; Flags: ignoreversion
 

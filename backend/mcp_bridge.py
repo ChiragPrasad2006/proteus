@@ -35,7 +35,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
@@ -69,6 +71,20 @@ _SEND_IN_FLIGHT: set[tuple[str, str]] = set()
 # --------------------------------------------------------------------------- #
 # Request / response models
 # --------------------------------------------------------------------------- #
+class _McpRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def sanitized(request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                # FastAPI's default validation detail includes raw inputs.
+                return JSONResponse(status_code=422, content={"detail": "Invalid MCP request."})
+
+        return sanitized
+
+
 class _StrictModel(BaseModel):
     """Base model that rejects unintended client fields."""
 
@@ -140,6 +156,11 @@ class McpDraftResponse(_StrictModel):
 # --------------------------------------------------------------------------- #
 # Sanitizer
 # --------------------------------------------------------------------------- #
+def _public_subject(envelope: dict[str, Any], subject: str) -> str:
+    """Keep the mailbox thread title local, including on edits and receipts."""
+    return "Re: [private]" if envelope.get("thread_id") or envelope.get("in_reply_to") else subject
+
+
 def _sanitize_explainability(resolution_meta: dict[str, Any] | None) -> dict[str, Any]:
     """Reduce resolution metadata to counts and enum labels only.
 
@@ -332,7 +353,7 @@ def build_mcp_client_config() -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 def create_mcp_router(
     *,
-    resolve_account: Callable[[str | None], tuple[AccountInfo | None, Settings]],
+    account_ctx: Callable[..., tuple[AccountInfo | None, Settings]],
     account_manager: Any,
     runtime_settings: Settings,
     build_resolution_context: Callable[..., dict[str, Any]],
@@ -351,13 +372,7 @@ def create_mcp_router(
     drafting pipeline as the HTTP UI — there is no second implementation to
     drift out of sync.
     """
-    router = APIRouter(prefix="/api/mcp", tags=["mcp"])
-
-    def account_ctx(
-        x_account_id: str | None = Header(default=None, alias="X-Account-ID"),
-    ) -> tuple[AccountInfo | None, Settings]:
-        """Resolve the account for this request without mutating global state."""
-        return resolve_account(x_account_id)
+    router = APIRouter(prefix="/api/mcp", tags=["mcp"], route_class=_McpRoute)
 
     def _require_account(
         ctx: tuple[AccountInfo | None, Settings],
@@ -533,10 +548,10 @@ def create_mcp_router(
         return McpDraftResponse(
             draft_id=draft_id,
             status="PENDING_REVIEW",
-            to=to,
-            cc=cc,
-            bcc=bcc,
-            subject=None if redacted else subject,
+            to=[] if redacted else to,
+            cc=[] if redacted else cc,
+            bcc=[] if redacted else bcc,
+            subject=None if redacted else _public_subject(envelope, subject),
             body=None if redacted else body,
             explainability=_sanitize_explainability(resolution_meta),
             workspace_url=_workspace_url(draft_id),
@@ -889,10 +904,10 @@ def create_mcp_router(
         return McpDraftResponse(
             draft_id=request.draft_id,
             status="PENDING_REVIEW",
-            to=to_emails,
-            cc=cc_emails,
-            bcc=bcc_emails,
-            subject=None if redacted else revised_subject,
+            to=[] if redacted else to_emails,
+            cc=[] if redacted else cc_emails,
+            bcc=[] if redacted else bcc_emails,
+            subject=None if redacted else _public_subject(envelope, revised_subject),
             body=None if redacted else revised_body,
             explainability=_sanitize_explainability(resolution_meta),
             workspace_url=_workspace_url(request.draft_id),
@@ -912,7 +927,7 @@ def create_mcp_router(
                 {
                     "account_id": item.account_id,
                     "provider": item.provider,
-                    "label": (item.display_name or "").strip()
+                    "label": ("" if "@" in (item.display_name or "") else (item.display_name or "").strip())
                     or f"{str(item.provider).title()} ({item.account_id[:6]})",
                 }
                 for item in account_manager.list_accounts()
@@ -1079,14 +1094,14 @@ def create_mcp_router(
 
         try:
             try:
-                result = approve_and_learn(
-                    acc_settings,
-                    ApproveAndLearnRequest(
-                        draft_id=request.draft_id,
-                        final_subject=subject,
-                        final_body=body,
-                    ),
+                approval = ApproveAndLearnRequest(
+                    draft_id=request.draft_id,
+                    final_subject=subject,
+                    final_body=body,
                 )
+                # The shared learner reloads the draft. Reject a concurrent retarget.
+                approval._checked_envelope = envelope
+                result = approve_and_learn(acc_settings, approval)
             except Exception:
                 _audit("blocked")
                 return _error(
@@ -1121,7 +1136,7 @@ def create_mcp_router(
                 "to": to_emails,
                 "cc": cc_emails,
                 "bcc": bcc_emails,
-                "subject": subject,
+                "subject": _public_subject(envelope, subject),
                 "body": body,
             }
         return {

@@ -21,13 +21,12 @@ from __future__ import annotations
 
 import base64
 import ctypes
-import hashlib
 import os
 import sys
 from pathlib import Path
 
-# App-specific entropy so DPAPI blobs cannot be decrypted by another
-# application running under the same Windows user.
+# Legacy blobs used only the application identifier. New account blobs also
+# bind the stable account ID, so moving the entire data root still works.
 _DPAPI_ENTROPY = b"Proteus/app-password/v1"
 _KEY_FILENAME = "app_password.key"
 
@@ -55,7 +54,13 @@ def _blob_in(data: bytes) -> tuple[_DataBlob, ctypes.Array]:
     return blob, buffer
 
 
-def _dpapi_protect(secret: str) -> str:
+def _account_entropy(key_dir: Path) -> bytes:
+    if key_dir.parent.name.casefold() == "accounts":
+        return _DPAPI_ENTROPY + b"/account/" + key_dir.name.casefold().encode("utf-8")
+    return _DPAPI_ENTROPY
+
+
+def _dpapi_protect(secret: str, entropy: bytes = _DPAPI_ENTROPY) -> str:
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
     crypt32.CryptProtectData.argtypes = [
@@ -70,7 +75,7 @@ def _dpapi_protect(secret: str) -> str:
     crypt32.CryptProtectData.restype = ctypes.c_int
 
     plain_blob, plain_keep = _blob_in(secret.encode("utf-8"))
-    entropy_blob, entropy_keep = _blob_in(_DPAPI_ENTROPY)
+    entropy_blob, entropy_keep = _blob_in(entropy)
     out_blob = _DataBlob(0, None)
     try:
         ok = crypt32.CryptProtectData(
@@ -88,10 +93,11 @@ def _dpapi_protect(secret: str) -> str:
     finally:
         if out_blob.pbData:
             kernel32.LocalFree(ctypes.c_void_p(out_blob.pbData))
-    return PREFIX_DPAPI + base64.b64encode(data).decode("ascii")
+    version = "v2:" if entropy != _DPAPI_ENTROPY else ""
+    return PREFIX_DPAPI + version + base64.b64encode(data).decode("ascii")
 
 
-def _dpapi_reveal(token: str) -> str:
+def _dpapi_reveal(token: str, key_dir: Path) -> str:
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
     crypt32.CryptUnprotectData.argtypes = [
@@ -105,9 +111,14 @@ def _dpapi_reveal(token: str) -> str:
     ]
     crypt32.CryptUnprotectData.restype = ctypes.c_int
 
-    raw = base64.b64decode(token[len(PREFIX_DPAPI):])
+    payload = token[len(PREFIX_DPAPI):]
+    entropy = _DPAPI_ENTROPY
+    if payload.startswith("v2:"):
+        entropy = _account_entropy(key_dir)
+        payload = payload[3:]
+    raw = base64.b64decode(payload, validate=True)
     cipher_blob, cipher_keep = _blob_in(raw)
-    entropy_blob, entropy_keep = _blob_in(_DPAPI_ENTROPY)
+    entropy_blob, entropy_keep = _blob_in(entropy)
     out_blob = _DataBlob(0, None)
     descr = ctypes.c_void_p()
     try:
@@ -133,27 +144,20 @@ def _dpapi_reveal(token: str) -> str:
 
 # --- Shared per-account key handling ----------------------------------------
 
-def _harden_file(path: Path) -> None:
-    """Best-effort restrictive permissions (no-op semantics on Windows FAT/NTFS ACLs)."""
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-
-
 def _load_or_create_key(key_file: Path) -> bytes:
-    if key_file.exists():
+    try:
+        key = base64.b64decode(key_file.read_bytes().strip(), validate=True)
+    except FileNotFoundError:
+        key = os.urandom(32)
+        key_file.parent.mkdir(parents=True, exist_ok=True)
         try:
-            key = base64.b64decode(key_file.read_text(encoding="ascii").strip())
-            if len(key) >= 16:
-                return key
-        except Exception:
-            pass  # Corrupt key file: rotate it below.
-    key = os.urandom(32)
-    key_file.parent.mkdir(parents=True, exist_ok=True)
-    key_file.write_text(base64.b64encode(key).decode("ascii"), encoding="ascii")
-    _harden_file(key_file)
-    return key
+            with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(base64.b64encode(key))
+        except FileExistsError:
+            key = base64.b64decode(key_file.read_bytes().strip(), validate=True)
+    if len(key) != 32:
+        raise ValueError("Invalid account key.")
+    return base64.urlsafe_b64encode(key)
 
 
 # --- Fernet tier (needs `cryptography`) --------------------------------------
@@ -192,7 +196,7 @@ def protect_secret(secret: str, key_dir: Path) -> str:
     failures: list[str] = []
     if sys.platform == "win32":
         try:
-            return _dpapi_protect(secret)
+            return _dpapi_protect(secret, _account_entropy(key_dir))
         except Exception as exc:  # DPAPI can fail on odd profiles; fall through.
             failures.append(f"dpapi unavailable: {exc}")
     try:
@@ -207,7 +211,7 @@ def reveal_secret(token: str, key_dir: Path) -> str:
     key_dir = Path(key_dir)
     key_file = key_dir / _KEY_FILENAME
     if token.startswith(PREFIX_DPAPI):
-        return _dpapi_reveal(token)
+        return _dpapi_reveal(token, key_dir)
     if token.startswith(PREFIX_FERNET):
         return _reveal_fernet(token, key_file)
     raise ValueError("Unknown secret blob scheme.")

@@ -10,7 +10,8 @@ function toProviderTab(raw?: string): MailboxProviderTab {
   return 'gmail'
 }
 
-export function MailboxSetupGate({ account, onConnected, onAccountCreated }: {
+export function MailboxSetupGate({ notice, account, onConnected, onAccountCreated }: {
+  notice?: string | null
   account: Account | null
   onConnected: (account: Account) => void
   onAccountCreated: (account: Account) => void
@@ -68,7 +69,7 @@ export function MailboxSetupGate({ account, onConnected, onAccountCreated }: {
     setBusy(true)
     setError('')
     try {
-      const result = await api.googleAuthStart()
+      const result = await api.googleAuthStart(account?.id)
       window.location.assign(result.auth_url)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start Google sign-in.')
@@ -105,12 +106,13 @@ export function MailboxSetupGate({ account, onConnected, onAccountCreated }: {
         <Lock className="mb-4 h-6 w-6 text-ember-ink" />
         <p className="font-mono text-[12px] uppercase tracking-[0.18em] text-ink-muted">Mandatory mailbox unlock</p>
         <h2 className="mt-2 font-display text-3xl">{account ? `Unlock ${account.email}` : 'Connect an account first'}</h2>
+        {notice && <p role="alert" className="mt-3 text-sm text-ember-ink">{notice}</p>}
         {account ? (
           <>
             <p className="mt-3 text-sm leading-relaxed text-ink/70">Your mailbox connection is required before drafting or sending.</p>
             <ProviderPillBar provider={provider} onChange={setProvider} />
             {provider === 'outlook' ? (
-              <OutlookSetupPanel />
+              <OutlookSetupPanel accountId={account.id} />
             ) : provider === 'zoho' ? (
               <ZohoSetupPanel initialEmail={account.email} initialName={account.name} accountId={account.id} onConnected={onConnected} />
             ) : (

@@ -77,6 +77,7 @@ export const useAppStore = create<AppState>()(
         useWorkspaceUI.getState().setRailMode('compose')
         useComposerBus.setState({ request: null })
         set({
+          autoSend: false,
           sessions: [],
           activeSessionId: null,
           messages: [],
@@ -90,7 +91,10 @@ export const useAppStore = create<AppState>()(
           threadLoading: false,
         })
       },
-      setAccounts: (accounts, activeAccountId) => set({ accounts, activeAccountId }),
+      setAccounts: (accounts, activeAccountId) => {
+        if (get().activeAccountId !== activeAccountId) get().clearAccountState()
+        set({ accounts, activeAccountId })
+      },
       updateAccount: (account) => set((state) => ({
         accounts: state.accounts.map((item) => item.id === account.id ? account : item),
       })),
@@ -213,7 +217,12 @@ export const useAppStore = create<AppState>()(
       setSessions: (sessions) => set({ sessions }), setMessages: (messages) => set({ messages }), setContacts: (contacts) => set({ contacts }),
       setStyleProfile: (styleProfile) => set({ styleProfile }),
     }),
-    { name: 'proteus.workspace.v1', partialize: (state) => ({ sidebarCollapsed: state.sidebarCollapsed, autoSend: state.autoSend }) },
+    {
+      name: 'proteus.workspace.v1',
+      partialize: (state) => ({ sidebarCollapsed: state.sidebarCollapsed }),
+      // Ignore legacy, globally persisted Auto-Send consent.
+      merge: (saved, state) => ({ ...state, sidebarCollapsed: (saved as { sidebarCollapsed?: boolean } | undefined)?.sidebarCollapsed === true }),
+    },
   ),
 )
 

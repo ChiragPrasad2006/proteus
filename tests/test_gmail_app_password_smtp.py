@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from fastapi.testclient import TestClient
 
@@ -57,7 +57,7 @@ class GmailAppPasswordSMTPTests(unittest.TestCase):
         with patch("backend.connectors.gmail_app_password.smtplib.SMTP_SSL", return_value=FakeSMTP()) as smtp_ssl:
             receipt = connector.send_email(request)
 
-        smtp_ssl.assert_called_once_with("smtp.gmail.com", 465)
+        smtp_ssl.assert_called_once_with("smtp.gmail.com", 465, context=ANY)
         self.assertEqual(sent["login"], ("kamisama7892@gmail.com", "abcdefghijklmnop"))
         self.assertEqual(sent["from_addr"], "kamisama7892@gmail.com")
         self.assertEqual(sent["to_addrs"], ["kamisama7892@gmail.com", "copy@example.test", "hidden@example.test"])
@@ -174,7 +174,7 @@ class GmailAppPasswordSMTPTests(unittest.TestCase):
             self.assertEqual(response.json()["receipt"]["status"], "sent")
             self.assertEqual(sent["to_addrs"], [target])
             self.assertEqual(sent["from_addr"], target)
-            smtp_ssl.assert_called_once_with("smtp.gmail.com", 465)
+            smtp_ssl.assert_called_once_with("smtp.gmail.com", 465, context=ANY)
             self.assertIsNone(store.load_pending_draft(draft_id))
             updated_card = sessions.get_draft_card(card["card_id"])
             self.assertIsNotNone(updated_card)
@@ -277,7 +277,7 @@ class GmailAppPasswordSMTPTests(unittest.TestCase):
 
             self.assertEqual(approved.status_code, 200, approved.text)
             self.assertEqual(approved.json()["status"], "SENT", approved.text)
-            smtp_ssl.assert_called_once_with("smtp.gmail.com", 465)
+            smtp_ssl.assert_called_once_with("smtp.gmail.com", 465, context=ANY)
             self.assertEqual(sent["to_addrs"], [target])
             self.assertEqual(sent["from_addr"], target)
             self.assertIsNone(store.load_pending_draft(draft_id))

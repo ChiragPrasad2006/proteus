@@ -12,6 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any, cast
 from urllib.parse import unquote
 
@@ -782,8 +783,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return active, runtime_settings.for_account(active.account_id)
         return None, runtime_settings
 
+    def account_header(
+        values: Annotated[list[str] | None, Header(alias="X-Account-ID")] = None,
+    ) -> str | None:
+        if values is None:
+            return None
+        if len(values) != 1 or not values[0].strip():
+            raise HTTPException(status_code=400, detail="Provide exactly one nonempty X-Account-ID.")
+        return values[0]
+
     def account_ctx(
-        x_account_id: Annotated[str | None, Header(alias="X-Account-ID")] = None,
+        x_account_id: str | None = Depends(account_header),
     ) -> tuple[AccountInfo | None, Settings]:
         """FastAPI dependency enforcing account isolation across /api/* endpoints.
 
@@ -1056,7 +1066,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 existing.account_id,
                 display_name=display_name,
                 avatar_url=avatar_url,
-                provider=provider,
+                provider=existing.provider if existing.mailbox_connected else provider,
             ) or existing
         else:
             account = account_manager.create_account(
@@ -1069,8 +1079,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         account_manager.set_active_account(account.account_id)
         return account
 
+    flow_lock = Lock()
+
+    def _remember_flow(state, provider, account_id, redirect_uri, **details):
+        if account_id is not None and not account_manager.get_account(account_id):
+            raise HTTPException(status_code=404, detail="Mailbox account no longer exists.")
+        now = time.time()
+        with flow_lock:
+            flows = app.state.oauth_flows
+            for key in list(flows):
+                if flows[key]["created_at"] <= now - 900:
+                    del flows[key]
+            flows[state] = dict(provider=provider, account_id=account_id, redirect_uri=redirect_uri,
+                                created_at=now, **details)
+
+    def _consume_flow(state, provider):
+        with flow_lock:
+            pending = app.state.oauth_flows.pop(state, None)
+        if (pending and pending["provider"] == provider
+                and 0 <= time.time() - pending["created_at"] < 900):
+            return pending
+        return None
+
+    def _finish_mailbox(pending, email, display_name, provider, save, background_tasks):
+        workspace = runtime_settings.frontend_url.rstrip("/") + "/workspace"
+        account = account_manager.get_account_by_email(email)
+        target = pending["account_id"]
+        if target is not None and (not account or account.account_id != target):
+            return RedirectResponse(f"{workspace}?auth=error&reason=account_mismatch")
+        if account is None:
+            account = account_manager.create_account(email=email, display_name=display_name, provider=provider)
+        settings = runtime_settings.for_account(account.account_id)
+        try:
+            save(settings)
+        except Exception:
+            return RedirectResponse(f"{workspace}?auth=error&reason=credential_storage_failed")
+        updated = account_manager.update_account(account.account_id, display_name=display_name,
+                                                 provider=provider, mailbox_connected=True)
+        if not updated:
+            return RedirectResponse(f"{workspace}?auth=error&reason=account_mismatch")
+        account_manager.set_active_account(account.account_id)
+        if not ProfileStore(settings).get_initial_sync_state()["initial_sync_completed"]:
+            background_tasks.add_task(start_initial_sync, account.account_id, runtime_settings, account_manager)
+        return RedirectResponse(f"{workspace}?auth=success&account_id={account.account_id}")
+
     @app.post("/api/auth/google/start", response_model=GoogleAuthStartResponse)
-    def google_auth_start() -> GoogleAuthStartResponse:
+    def google_auth_start(account_id: str | None = None) -> GoogleAuthStartResponse:
         """Begin the Google OAuth2 desktop flow and return the consent URL."""
         client_file = _oauth_client_file()
         if client_file is None:
@@ -1078,7 +1132,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         connector = GmailConnector(
             client_file,
             runtime_settings.oauth_token_dir / "pending_identity.json",
-            scopes=list(runtime_settings.google_oauth_scopes),
+            scopes=list(runtime_settings.google_oauth_scopes) + (
+                [GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE] if account_id is not None else []
+            ),
         )
         redirect_uri = runtime_settings.google_oauth_redirect_uri
         state = secrets.token_urlsafe(24)
@@ -1090,10 +1146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # Persist the flow (with its PKCE verifier) until the callback arrives.
-        cutoff = time.time() - 900
-        flows = {k: v for k, v in app.state.oauth_flows.items() if v.get("created_at", 0) >= cutoff}
-        flows[returned_state] = {"flow": flow, "created_at": time.time(), "redirect_uri": redirect_uri}
-        app.state.oauth_flows = flows
+        _remember_flow(returned_state, "google", account_id, redirect_uri, flow=flow, connector=connector)
         return GoogleAuthStartResponse(auth_url=auth_url, state=returned_state, redirect_uri=redirect_uri)
 
     @app.get("/api/auth/google/callback")
@@ -1105,27 +1158,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> RedirectResponse:
         """Exchange the code, create/activate the account, then redirect to the frontend."""
         frontend = runtime_settings.frontend_url.rstrip("/")
-        if error:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason={error}")
-        if not code or not state:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason=missing_code_or_state")
-
-        pending = app.state.oauth_flows.pop(state, None)
-        if pending is None:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason=unknown_or_expired_state")
-
-        client_secrets = _oauth_client_file()
-        if client_secrets is None:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason=oauth_client_missing")
-        connector = GmailConnector(
-            client_secrets,
-            runtime_settings.oauth_token_dir / "pending_identity.json",
-            scopes=list(runtime_settings.google_oauth_scopes),
-        )
+        pending = _consume_flow(state, "google")
+        if not pending:
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=unknown_or_expired_state")
+        if error or not code:
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=authorization_denied")
+        connector = pending["connector"]
         try:
             credentials = connector.exchange_code(pending["flow"], code, pending.get("redirect_uri"))
         except ConnectorError:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason=exchange_failed")
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=exchange_failed")
 
         try:
             info = connector.fetch_user_info(credentials)
@@ -1134,24 +1176,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         email = str(info.get("email") or "").strip().lower()
         if not email:
-            return RedirectResponse(url=f"{frontend}/?auth=error&reason=no_email_returned")
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=no_email_returned")
 
         display_name = str(info.get("name") or email.split("@")[0])
         avatar_url = str(info.get("picture") or "")
 
+        if pending["account_id"] is not None:
+            granted = credentials.granted_scopes
+            if granted is None:
+                granted = credentials.scopes
+            if not {GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE}.issubset(granted or []):
+                return RedirectResponse(f"{frontend}/workspace?auth=error&reason=missing_mailbox_scopes")
+            if not credentials.refresh_token:
+                return RedirectResponse(f"{frontend}/workspace?auth=error&reason=missing_refresh_token")
+            return _finish_mailbox(
+                pending, email, display_name, "gmail",
+                lambda settings: connector.save_credentials(credentials, settings.oauth_token_dir / "gmail_token.json"),
+                background_tasks,
+            )
+
         account = _create_or_update_identity(email, display_name, avatar_url)
-
-        acc_settings = runtime_settings.for_account(account.account_id)
-        try:
-            connector.save_credentials(credentials, acc_settings.oauth_token_dir / "google_identity.json")
-        except Exception:
-            pass
-
-        if account.mailbox_connected and not ProfileStore(acc_settings).get_initial_sync_state()["initial_sync_completed"]:
-            background_tasks.add_task(start_initial_sync, account.account_id, runtime_settings, account_manager)
-
-        # Identity sign-in never proves mailbox access. The workspace gate owns
-        # the subsequent IMAP/SMTP App Password verification and ingestion.
         return RedirectResponse(url=f"{frontend}/workspace?auth=success&account_id={account.account_id}")
 
     @app.get("/api/auth/google/status", response_model=GoogleOAuthCredentialsStatus)
@@ -1170,18 +1214,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         import json
         try:
             creds = json.loads(request.client_secret_json)
-            # Validate it has the required structure for a desktop OAuth client
-            if "installed" not in creds and "web" not in creds:
-                raise ValueError("Invalid client_secret.json: must contain 'installed' or 'web' client configuration")
+            if not isinstance(creds, dict) or ("web" in creds) == ("installed" in creds):
+                raise ValueError("Expected one web or installed Google OAuth client.")
+            config = creds.get("web") or creds.get("installed")
+            if not isinstance(config, dict) or not all(
+                isinstance(config.get(k), str) and config[k].strip() for k in ("client_id", "client_secret")
+            ):
+                raise ValueError("Upload the Google OAuth client JSON with a client ID and secret.")
+            if (config.get("auth_uri") not in ("https://accounts.google.com/o/oauth2/auth",
+                                               "https://accounts.google.com/o/oauth2/v2/auth")
+                    or config.get("token_uri") != "https://oauth2.googleapis.com/token"):
+                raise ValueError("Expected Google OAuth authorization and token endpoints.")
+            redirects = config.get("redirect_uris")
+            if "web" in creds and (not isinstance(redirects, list)
+                                   or runtime_settings.google_oauth_redirect_uri not in redirects):
+                raise ValueError(f"Register this redirect URI in Google Cloud: {runtime_settings.google_oauth_redirect_uri}")
             client_secrets_path = runtime_settings.local_user_data_dir / "client_secret.json"
-            client_secrets_path.write_text(request.client_secret_json, encoding="utf-8")
+            client_secrets_path.write_text(
+                protect_secret(request.client_secret_json, runtime_settings.local_user_data_dir), encoding="utf-8"
+            )
             return GoogleOAuthCredentialsStatus(configured=True, message="Google OAuth credentials uploaded successfully")
         except json.JSONDecodeError:
             raise HTTPException(status_code=400, detail="Invalid JSON format")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to save credentials: {exc}")
+            raise HTTPException(status_code=500, detail="Failed to save Google client configuration.")
 
     @app.post("/api/auth/identity")
     def local_identity_login(request: IdentityLoginRequest) -> dict[str, Any]:
@@ -1212,6 +1270,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ConnectorError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        # A saved profile can restore the connection flag. Persist credentials first.
+        secret_path = acc_settings.local_user_data_dir / "app_password.bin"
+        try:
+            secret_path.write_text(protect_secret(app_password, acc_settings.local_user_data_dir), encoding="utf-8")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail="Could not save Gmail mailbox credentials.") from exc
+
         store = ProfileStore(acc_settings)
         status = _clean_and_persist(raw_records, store, acc_settings)
         cleaned = store.load_cleaned_emails()
@@ -1239,8 +1304,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 pass
 
-        secret_path = acc_settings.local_user_data_dir / "app_password.bin"
-        secret_path.write_text(protect_secret(app_password, acc_settings.local_user_data_dir), encoding="utf-8")
         updated = account_manager.update_account(account.account_id, mailbox_connected=True) or account
         if not store.get_initial_sync_state()["initial_sync_completed"]:
             start_initial_sync(updated.account_id, runtime_settings, account_manager)
@@ -1329,7 +1392,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/api/auth/outlook/start", response_model=OutlookAuthStartResponse)
-    def outlook_auth_start() -> OutlookAuthStartResponse:
+    def outlook_auth_start(account_id: str | None = None) -> OutlookAuthStartResponse:
         cfg = load_outlook_oauth_config(runtime_settings)
         if cfg is None:
             raise HTTPException(status_code=400, detail="MISSING_OUTLOOK_OAUTH_CONFIG")
@@ -1337,15 +1400,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         code_verifier, code_challenge = generate_pkce_pair()
         redirect_uri = runtime_settings.outlook_oauth_redirect_uri
         auth_url = build_outlook_auth_url(cfg, redirect_uri=redirect_uri, state=state, code_challenge=code_challenge)
-        cutoff = time.time() - 900
-        flows = {k: v for k, v in app.state.oauth_flows.items() if v.get("created_at", 0) >= cutoff}
-        flows[state] = {
-            "provider": "outlook",
-            "code_verifier": code_verifier,
-            "redirect_uri": redirect_uri,
-            "created_at": time.time(),
-        }
-        app.state.oauth_flows = flows
+        _remember_flow(state, "outlook", account_id, redirect_uri, code_verifier=code_verifier)
         return OutlookAuthStartResponse(auth_url=auth_url, state=state, redirect_uri=redirect_uri)
 
     @app.get("/api/auth/outlook/callback")
@@ -1356,13 +1411,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         error: str | None = None,
     ) -> RedirectResponse:
         frontend = runtime_settings.frontend_url.rstrip("/")
-        if error:
-            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason={error}")
-        if not code or not state:
-            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=missing_code_or_state")
-        pending = app.state.oauth_flows.pop(state, None)
-        if not pending or pending.get("provider") != "outlook":
+        pending = _consume_flow(state, "outlook")
+        if not pending:
             return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=unknown_or_expired_state")
+        if error or not code:
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=authorization_denied")
         cfg = load_outlook_oauth_config(runtime_settings)
         if cfg is None:
             return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=outlook_config_missing")
@@ -1382,39 +1435,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=no_email_returned")
         display_name = str(me.get("displayName") or email.split("@")[0])
 
-        existing = account_manager.get_account_by_email(email)
-        if existing is not None:
-            account = account_manager.update_account(
-                existing.account_id,
-                display_name=display_name,
-                provider="outlook",
-                mailbox_connected=True,
-            ) or existing
-        else:
-            account = account_manager.create_account(
-                email=email,
-                display_name=display_name,
-                provider="outlook",
-                mailbox_connected=True,
-            )
-        account_manager.set_active_account(account.account_id)
-        acc_settings = runtime_settings.for_account(account.account_id)
-        save_outlook_tokens(acc_settings, tokens)
-        if not ProfileStore(acc_settings).get_initial_sync_state()["initial_sync_completed"]:
-            background_tasks.add_task(start_initial_sync, account.account_id, runtime_settings, account_manager)
-        return RedirectResponse(url=f"{frontend}/workspace?auth=success&account_id={account.account_id}")
+        return _finish_mailbox(pending, email, display_name, "outlook",
+                               lambda settings: save_outlook_tokens(settings, tokens), background_tasks)
 
-    # --- Zoho Mail (App Password default + optional OAuth2) ----------------
     @app.post("/api/onboarding/connect-zoho", response_model=MailboxConnectResponse)
     def connect_zoho(
         request: ConnectZohoRequest,
-        x_account_id: Annotated[str | None, Header(alias="X-Account-ID")] = None,
+        x_account_id: str | None = Depends(account_header),
     ) -> MailboxConnectResponse:
         """Validate Zoho IMAP+SMTP (with pro->free fallback), encrypt credentials, and ingest Sent mail."""
         email = request.email.strip().lower()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
             raise HTTPException(status_code=422, detail="Enter a valid Zoho Mail address.")
         app_password = request.app_password.strip()
+
+        account: AccountInfo | None = None
+        if x_account_id:
+            account = account_manager.get_account(x_account_id)
+            if account is None:
+                raise HTTPException(status_code=404, detail="Unknown account.")
+            if account.email.strip().lower() != email:
+                raise HTTPException(status_code=400, detail="Zoho email must match the selected account.")
 
         try:
             connector = ZohoMailConnector(email_address=email, app_password=app_password, region=request.region)
@@ -1423,38 +1464,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ConnectorError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        account: AccountInfo | None = None
-        if x_account_id:
-            account = account_manager.get_account(x_account_id)
-            if account is None:
-                raise HTTPException(status_code=404, detail=f"Unknown account '{x_account_id}'.")
-            account = account_manager.update_account(
-                account.account_id,
-                email=email,
-                display_name=(request.display_name or account.display_name or email.split("@")[0]).strip(),
-                provider="zoho",
-                mailbox_connected=True,
-            ) or account
-        else:
-            existing = account_manager.get_account_by_email(email)
-            display_name = (request.display_name or email.split("@")[0]).strip()
-            if existing is not None:
-                account = account_manager.update_account(
-                    existing.account_id,
-                    display_name=display_name,
-                    provider="zoho",
-                    mailbox_connected=True,
-                ) or existing
-            else:
-                account = account_manager.create_account(
-                    email=email,
-                    display_name=display_name,
-                    provider="zoho",
-                    mailbox_connected=True,
-                )
-        account_manager.set_active_account(account.account_id)
+        account = account or account_manager.get_account_by_email(email)
+        display_name = (request.display_name or (account and account.display_name) or email.split("@")[0]).strip()
+        if account is None:
+            account = account_manager.create_account(email=email, display_name=display_name, provider="zoho")
         acc_settings = runtime_settings.for_account(account.account_id)
-        status = _ingest_sent_records(acc_settings, raw_records)
 
         cred_payload = json.dumps({
             "email": email,
@@ -1464,8 +1478,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "smtp_host": conn_info.get("smtp_host", connector.smtp_host),
         })
         cred_path = acc_settings.local_user_data_dir / "zoho_credentials.bin"
-        cred_path.write_text(protect_secret(cred_payload, acc_settings.local_user_data_dir), encoding="utf-8")
-        updated = account_manager.get_account(account.account_id) or account
+        try:
+            cred_path.write_text(protect_secret(cred_payload, acc_settings.local_user_data_dir), encoding="utf-8")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail="Could not save Zoho mailbox credentials.") from exc
+        status = _ingest_sent_records(acc_settings, raw_records)
+        updated = account_manager.update_account(
+            account.account_id, display_name=display_name, provider="zoho", mailbox_connected=True
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Mailbox account no longer exists.")
+        account_manager.set_active_account(account.account_id)
         if not ProfileStore(acc_settings).get_initial_sync_state()["initial_sync_completed"]:
             start_initial_sync(updated.account_id, runtime_settings, account_manager)
         return MailboxConnectResponse(
@@ -1512,22 +1535,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/api/auth/zoho/start", response_model=ZohoAuthStartResponse)
-    def zoho_auth_start() -> ZohoAuthStartResponse:
+    def zoho_auth_start(account_id: str | None = None) -> ZohoAuthStartResponse:
         cfg = load_zoho_oauth_config(runtime_settings)
         if cfg is None:
             raise HTTPException(status_code=400, detail="MISSING_ZOHO_OAUTH_CONFIG")
         state = secrets.token_urlsafe(24)
         redirect_uri = runtime_settings.zoho_oauth_redirect_uri
         auth_url = build_zoho_auth_url(cfg, redirect_uri=redirect_uri, state=state)
-        cutoff = time.time() - 900
-        flows = {k: v for k, v in app.state.oauth_flows.items() if v.get("created_at", 0) >= cutoff}
-        flows[state] = {
-            "provider": "zoho",
-            "region": cfg.get("region", "in"),
-            "redirect_uri": redirect_uri,
-            "created_at": time.time(),
-        }
-        app.state.oauth_flows = flows
+        _remember_flow(state, "zoho", account_id, redirect_uri, region=cfg.get("region", "in"))
         return ZohoAuthStartResponse(auth_url=auth_url, state=state, redirect_uri=redirect_uri)
 
     @app.get("/api/auth/zoho/callback")
@@ -1538,13 +1553,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         error: str | None = None,
     ) -> RedirectResponse:
         frontend = runtime_settings.frontend_url.rstrip("/")
-        if error:
-            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason={error}")
-        if not code or not state:
-            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=missing_code_or_state")
-        pending = app.state.oauth_flows.pop(state, None)
-        if not pending or pending.get("provider") != "zoho":
+        pending = _consume_flow(state, "zoho")
+        if not pending:
             return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=unknown_or_expired_state")
+        if error or not code:
+            return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=authorization_denied")
         cfg = load_zoho_oauth_config(runtime_settings)
         if cfg is None:
             return RedirectResponse(url=f"{frontend}/workspace?auth=error&reason=zoho_config_missing")
@@ -1565,27 +1578,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tokens["zoho_account_id"] = info.get("zoho_account_id", "")
         tokens["region"] = cfg.get("region", "in")
 
-        existing = account_manager.get_account_by_email(email)
-        if existing is not None:
-            account = account_manager.update_account(
-                existing.account_id,
-                display_name=display_name,
-                provider="zoho",
-                mailbox_connected=True,
-            ) or existing
-        else:
-            account = account_manager.create_account(
-                email=email,
-                display_name=display_name,
-                provider="zoho",
-                mailbox_connected=True,
-            )
-        account_manager.set_active_account(account.account_id)
-        acc_settings = runtime_settings.for_account(account.account_id)
-        save_zoho_tokens(acc_settings, tokens)
-        if not ProfileStore(acc_settings).get_initial_sync_state()["initial_sync_completed"]:
-            background_tasks.add_task(start_initial_sync, account.account_id, runtime_settings, account_manager)
-        return RedirectResponse(url=f"{frontend}/workspace?auth=success&account_id={account.account_id}")
+        return _finish_mailbox(pending, email, display_name, "zoho",
+                               lambda settings: save_zoho_tokens(settings, tokens), background_tasks)
 
     # --- Account management -------------------------------------------------
     @app.get("/api/accounts", response_model=AccountListResponse)
@@ -1785,7 +1779,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/pilot/metrics", response_model=PilotMetricsResponse)
     def get_pilot_metrics(
-        x_account_id: Annotated[str | None, Header(alias="X-Account-ID")] = None,
+        x_account_id: str | None = Depends(account_header),
     ) -> PilotMetricsResponse:
         """Return strictly local, PII-free aggregate usage counts for one account."""
         if not x_account_id or not x_account_id.strip():
@@ -2266,7 +2260,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # envelope, and drafting code as the UI without duplicating them.
     app.include_router(
         create_mcp_router(
-            resolve_account=_resolve_account,
+            account_ctx=account_ctx,
             account_manager=account_manager,
             runtime_settings=runtime_settings,
             build_resolution_context=_build_resolution_context,
@@ -2609,7 +2603,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/chat/turn", response_model=ChatTurnResponse)
     def chat_turn(
         request: ChatTurnRequest,
-        x_account_id: Annotated[str | None, Header(alias="X-Account-ID")] = None,
+        x_account_id: str | None = Depends(account_header),
         ctx: tuple[AccountInfo | None, Settings] = Depends(account_ctx),
     ) -> ChatTurnResponse:
         """Parse NL -> resolve contacts -> RAG -> draft -> first-recipient gate."""

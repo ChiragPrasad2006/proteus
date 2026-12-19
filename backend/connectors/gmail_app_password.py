@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import imaplib
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import make_msgid
 from typing import Any
@@ -45,13 +46,13 @@ class GmailAppPasswordConnector(BaseEmailConnector):
         """Prove that the password can authenticate to both Gmail transports."""
         self._validate_inputs()
         try:
-            with imaplib.IMAP4_SSL(self.IMAP_HOST, self.IMAP_PORT) as client:
+            with imaplib.IMAP4_SSL(self.IMAP_HOST, self.IMAP_PORT, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
         except (imaplib.IMAP4.error, OSError) as exc:
             raise ConnectorError("Gmail IMAP sign-in failed. Check the email and App Password.") from exc
 
         try:
-            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT) as client:
+            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT, context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
         except (smtplib.SMTPException, OSError) as exc:
             raise ConnectorError("Gmail SMTP sign-in failed. Check the email and App Password.") from exc
@@ -81,7 +82,7 @@ class GmailAppPasswordConnector(BaseEmailConnector):
         """Fetch the most recent messages from Gmail's Sent folder over IMAP SSL."""
         self._validate_inputs()
         try:
-            with imaplib.IMAP4_SSL(self.IMAP_HOST, self.IMAP_PORT) as client:
+            with imaplib.IMAP4_SSL(self.IMAP_HOST, self.IMAP_PORT, ssl_context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
                 self._sent_folder(client)
                 status, data = client.search(None, "ALL")
@@ -91,7 +92,7 @@ class GmailAppPasswordConnector(BaseEmailConnector):
                 records: list[RawSentEmail] = []
                 for number in reversed(numbers):
                     message_number = number.decode("ascii", errors="replace")
-                    status, parts = client.fetch(message_number, "(RFC822)")
+                    status, parts = client.fetch(message_number, "(BODY.PEEK[])")
                     if status != "OK" or not parts or not isinstance(parts[0], tuple):
                         continue
                     import email
@@ -172,7 +173,7 @@ class GmailAppPasswordConnector(BaseEmailConnector):
         message.set_content(req.body, subtype="plain")
 
         try:
-            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT) as client:
+            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT, context=ssl.create_default_context()) as client:
                 client.login(self.email, self.app_password)
                 client.send_message(message, from_addr=self.email, to_addrs=req.to + req.cc + req.bcc)
             return SendReceipt(

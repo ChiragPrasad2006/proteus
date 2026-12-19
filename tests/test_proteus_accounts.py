@@ -20,6 +20,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -281,6 +282,39 @@ class AccountIdEnforcementTests(_AccountTestBase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["session_id"])
+
+    def test_empty_or_ambiguous_header_never_selects_a_mailbox(self) -> None:
+        accounts = self._demo_seed()
+        ids = [a["account_id"] for a in accounts.values()]
+        self.assertEqual(self.client.get("/api/chat/sessions").status_code, 200)
+        for route in ("/api/chat/sessions", "/api/pilot/metrics"):
+            for values in ([""], ids):
+                with self.subTest(route=route, values=values):
+                    response = self.client.get(route, headers=[("X-Account-ID", v) for v in values])
+                    self.assertEqual(response.status_code, 400)
+
+    def test_mcp_and_chat_reject_empty_or_duplicate_account_headers(self) -> None:
+        ids = [a["account_id"] for a in self._demo_seed().values()]
+        for route, body in (
+            ("/api/mcp/manage-draft", {"action": "status"}),
+            ("/api/chat/turn", {"user_message": "hello"}),
+        ):
+            for values in ([""], ids):
+                response = self.client.post(route, headers=[("X-Account-ID", v) for v in values], json=body)
+                self.assertEqual(response.status_code, 400)
+
+    def test_zoho_rejects_invalid_account_before_connecting(self) -> None:
+        ids = [a["account_id"] for a in self._demo_seed().values()]
+        with patch("backend.main.ZohoMailConnector") as connector:
+            connector.return_value.test_connection.side_effect = AssertionError("unexpected connection")
+            for values, expected in (([""], 400), (ids, 400), (["unknown"], 404), ([ids[0]], 400)):
+                response = self.client.post(
+                    "/api/onboarding/connect-zoho",
+                    headers=[("X-Account-ID", v) for v in values],
+                    json={"email": "different@example.com", "app_password": "fake"},
+                )
+                self.assertEqual(response.status_code, expected)
+            connector.assert_not_called()
 
 
 class AccountSwitchDeleteTests(_AccountTestBase):

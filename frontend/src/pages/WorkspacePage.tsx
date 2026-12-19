@@ -135,7 +135,20 @@ export function WorkspacePage() {
         const redirectAccountId = params.get('auth') === 'success' ? params.get('account_id') : null
         const activeId = redirectAccountId ?? result.active_account_id
         setAccounts(result.accounts, activeId)
-        if (redirectAccountId) window.history.replaceState({}, '', '/workspace')
+        if (params.get('auth') === 'error') {
+          const messages: Record<string, string> = {
+            account_mismatch: 'Choose the same email shown here when signing in with your provider.',
+            unknown_or_expired_state: 'This sign-in link expired or was already used. Start sign-in again.',
+            authorization_denied: 'Sign-in was cancelled or denied. Try again and approve mailbox access.',
+            credential_storage_failed: 'Proteus could not save your mailbox credentials. Check local storage and try again.',
+            missing_mailbox_scopes: 'Allow both Gmail read and send permissions to unlock your mailbox.',
+            missing_refresh_token: 'Google did not grant offline access. Sign in again and approve access.',
+            no_email_returned: 'Your provider did not return an email address. Check account permissions.',
+          }
+          const reason = params.get('reason') ?? ''
+          setBanner(Object.hasOwn(messages, reason) ? messages[reason] : 'Mailbox sign-in failed. Check the OAuth client, redirect URI and permissions, then try again.')
+        }
+        if (redirectAccountId || params.get('auth') === 'error') window.history.replaceState({}, '', '/workspace')
         if (activeId) await setActiveAccount(activeId)
       } catch (err) {
         if (!disposed) setBanner(humanError(err))
@@ -386,7 +399,7 @@ export function WorkspacePage() {
             <SessionRail collapsed={layout.leftCollapsed} onToggleCollapsed={() => update({ leftCollapsed: !layout.leftCollapsed })} />
           </div>
         ) : null}
-        <MailboxSetupGate account={account} onConnected={handleMailboxConnected} onAccountCreated={handleAccountCreated} />
+        <MailboxSetupGate key={account?.id} notice={banner} account={account} onConnected={handleMailboxConnected} onAccountCreated={handleAccountCreated} />
         <Toasts />
       </div>
     )

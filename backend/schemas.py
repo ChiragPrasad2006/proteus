@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 Formality = Literal["casual", "semi-formal", "strict-executive", "blunt-technical"]
 Directness = Literal["low", "balanced", "high"]
@@ -263,6 +263,7 @@ class DispatchResponse(StrictModel):
 class ApproveAndLearnRequest(StrictModel):
     """Request to approve a pending draft and extract style rules from user edits."""
 
+    _checked_envelope: dict[str, Any] | None = PrivateAttr(default=None)
     draft_id: str
     final_subject: str
     final_body: str
