@@ -1,4 +1,4 @@
-"""Local Qwen-backed global style profiling with deep reasoning mode (think=True)."""
+"""Local Qwen-backed global style profiling."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class ProfilerUnavailable(RuntimeError):
 
 
 class QwenStyleProfiler:
-    """Sample local mail and derive GlobalStyleCard with local Qwen using deep reasoning mode (think=True)."""
+    """Sample local mail and derive a GlobalStyleCard with local Qwen."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -181,29 +181,31 @@ class QwenStyleProfiler:
         )
 
     def _profile_with_ollama(self, sample: list[CleanedSentEmail], model_name: str) -> GlobalStyleCard:
-        """Ask a locally running Ollama model with deep reasoning mode (think=True)."""
+        """Request a schema-constrained final answer from the local Ollama model."""
         endpoint = f"{self.settings.ollama_url.rstrip('/')}/api/chat"
         last_error = "no Ollama response"
-        messages = [
-            {"role": "system", "content": PROFILE_SYSTEM_PROMPT},
-            {"role": "user", "content": self._prompt(sample)},
-        ]
-        content = ""
+        prompt = self._prompt(sample)
         for attempt in range(2):
+            user_prompt = prompt
+            if attempt:
+                user_prompt += "\n\nReturn one complete JSON style card with every required field."
             try:
                 response = httpx.post(
                     endpoint,
                     json={
                         "model": model_name,
-                        "messages": messages,
+                        "messages": [
+                            {"role": "system", "content": PROFILE_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_prompt},
+                        ],
                         "stream": False,
                         "format": LOCAL_STYLE_CARD_SCHEMA,
+                        "think": False,
                         "options": {
                             "temperature": 0.6,
                             "top_p": 0.95,
                             "top_k": 20,
                             "num_ctx": self.settings.ollama_num_ctx,
-                            "think": True,  # Deep reasoning mode for profiling
                         },
                     },
                     timeout=180,
@@ -211,26 +213,19 @@ class QwenStyleProfiler:
                 if response.status_code == 404:
                     raise ProfilerUnavailable(f"Ollama model '{model_name}' is not installed.")
                 response.raise_for_status()
-                content = response.json().get("message", {}).get("content", "")
-                # Strip thinking blocks if present
-                if "question" in content and "answer" in content:
-                    content = re.sub(r"question.*?answer", "", content, flags=re.DOTALL).strip()
+                payload = response.json()
+                message = payload.get("message") if isinstance(payload, dict) else None
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, str) or not content.strip():
+                    if isinstance(message, dict) and message.get("thinking"):
+                        raise ValueError("Ollama returned reasoning without a final style card")
+                    raise ValueError("Ollama returned no final style card content")
                 card = self._card_from_response(content, "ollama", model_name, len(sample))
                 if self._is_copied_prompt_example(card):
                     raise ValueError("model copied the prompt example instead of analyzing the email sample")
                 return card
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = str(exc)
-                if attempt == 0 and content:
-                    messages.extend(
-                        [
-                            {"role": "assistant", "content": content},
-                            {
-                                "role": "user",
-                                "content": "Correct the previous response to match every JSON enum and field exactly. Return JSON only.",
-                            },
-                        ]
-                    )
         raise ProfilerUnavailable(f"Ollama profiler '{model_name}' failed: {last_error}")
 
     def _profile_with_transformers(self, sample: list[CleanedSentEmail]) -> GlobalStyleCard:

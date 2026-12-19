@@ -877,8 +877,6 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
             "top_k": 20,
             "num_ctx": self.settings.ollama_num_ctx,
         }
-        if think:
-            options["think"] = True
 
         try:
             response = httpx.post(
@@ -886,6 +884,7 @@ Use the reference emails ONLY to match tone, cadence, greeting, and sign-off. NE
                 json={
                     "model": model_name,
                     "messages": messages,
+                    "think": think,
                     "stream": False,
                     "options": options,
                 },

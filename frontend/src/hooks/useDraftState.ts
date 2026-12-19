@@ -10,14 +10,23 @@
  */
 
 import { create } from 'zustand'
-import { api } from '@/lib/api'
-import { discardDraft, saveDraftEdits } from '@/lib/localAdapter'
+import { api, ApiError } from '@/lib/api'
+import { discardDraft, LocalAdapterError, saveDraftEdits } from '@/lib/localAdapter'
 import { audienceFor, friendlyName, unifiedFromWire } from '@/lib/status'
 import { toast } from '@/stores/useToastStore'
 import type { EmailDraft, LearnedRule, ResolutionMeta, UnifiedDraftStatus, WorkspaceDraft } from '@/types'
-import { uid } from '@/lib/utils'
+import { isValidEmail, uid } from '@/lib/utils'
 
 export const SEND_COUNTDOWN_SECONDS = 10
+const missingDraftMessage = 'This draft is no longer available. Copy any text you want to keep and ask again in chat.'
+
+function sendValidationError(draft: WorkspaceDraft): string | undefined {
+  if (!draft.to.length) return 'Add at least one To recipient before sending.'
+  if ([...draft.to, ...draft.cc, ...draft.bcc].some((email) => !isValidEmail(email))) {
+    return 'Fix the recipient addresses before sending.'
+  }
+  if (!draft.body.trim()) return 'Add a message before sending.'
+}
 
 interface DraftState {
   drafts: Record<string, WorkspaceDraft>
@@ -61,7 +70,7 @@ function fromCard(card: EmailDraft, sessionId: string, accountId: string): Works
   const now = new Date().toISOString()
   const status = unifiedFromWire(card.status)
   const base: WorkspaceDraft = {
-    id: card.id || uid('draft'),
+    id: card.id,
     sessionId,
     accountId,
     to: card.to,
@@ -101,7 +110,13 @@ export const useDraftState = create<DraftState>((set, get) => {
   const finalizeSend = async (draftId: string) => {
     clearCountdownTimer(draftId)
     const draft = get().drafts[draftId]
-    if (!draft || draft.status === 'sent') return
+    if (!draft || draft.status !== 'sending_countdown') return
+    const validationError = sendValidationError(draft)
+    if (validationError) {
+      patchDraft(draftId, { status: draft.preCountdownStatus ?? 'pending_review', countdownEndsAt: undefined })
+      toast(validationError, 'warning')
+      return
+    }
     patchDraft(draftId, { status: 'sending', countdownEndsAt: undefined })
     try {
       const result = await api.approveAndLearn(
@@ -133,12 +148,13 @@ export const useDraftState = create<DraftState>((set, get) => {
         toast('Send failed — the draft is still here for retry.', 'warning', 6000)
       }
     } catch (err) {
+      const missing = err instanceof ApiError && err.status === 404
       patchDraft(draftId, {
         status: 'failed',
-        sendError: err instanceof Error ? err.message : 'The send did not go through.',
+        sendError: missing ? missingDraftMessage : err instanceof Error ? err.message : 'The send did not go through.',
         updatedAt: new Date().toISOString(),
       })
-      toast('Send failed — the draft is still here for retry.', 'warning', 6000)
+      toast(missing ? missingDraftMessage : 'Send failed — the draft is still here for retry.', 'warning', 6000)
     }
   }
 
@@ -151,6 +167,7 @@ export const useDraftState = create<DraftState>((set, get) => {
       set((state) => {
         const drafts = { ...state.drafts }
         for (const card of cards) {
+          if (!card.id) continue
           const incoming = fromCard(card, sessionId, accountId)
           const existing = drafts[incoming.id]
           if (!existing) {
@@ -178,6 +195,7 @@ export const useDraftState = create<DraftState>((set, get) => {
     },
 
     ingestTurnDraft: (card, sessionId, accountId) => {
+      if (!card.id) return
       const incoming = fromCard(card, sessionId, accountId)
       set((state) => {
         const existing = state.drafts[incoming.id]
@@ -212,6 +230,7 @@ export const useDraftState = create<DraftState>((set, get) => {
     },
 
     ingestStagedDraft: (card, accountId) => {
+      if (!card.id) return
       const incoming = fromCard(card, `mcp:${card.id}`, accountId)
       set((state) => {
         const existing = state.drafts[incoming.id]
@@ -304,7 +323,8 @@ export const useDraftState = create<DraftState>((set, get) => {
       try {
         await discardDraft(draft.accountId, draftId)
       } catch (err) {
-        toast(err instanceof Error ? err.message : 'Could not discard the draft.', 'warning', 6000)
+        const missing = err instanceof LocalAdapterError && err.status === 404
+        toast(missing ? missingDraftMessage : err instanceof Error ? err.message : 'Could not discard the draft.', 'warning', 6000)
         return
       }
       set((state) => {
@@ -334,6 +354,10 @@ export const useDraftState = create<DraftState>((set, get) => {
         }, draft.accountId)
         const current = get().drafts[draftId]
         if (!current) return false
+        if (!result.body.trim()) {
+          toast('The revision came back empty. Try refining the draft again.', 'warning', 6000)
+          return false
+        }
         const version = makeVersion({ subject: result.subject, body: result.body, versions: current.versions }, 'refined')
         patchDraft(draftId, {
           subject: result.subject,
@@ -349,7 +373,8 @@ export const useDraftState = create<DraftState>((set, get) => {
         toast(`Draft refined — ${version.label} ready for review.`)
         return true
       } catch (err) {
-        toast(err instanceof Error ? err.message : 'Could not refine the draft.', 'warning', 6000)
+        const missing = err instanceof ApiError && err.status === 404
+        toast(missing ? missingDraftMessage : err instanceof Error ? err.message : 'Could not refine the draft.', 'warning', 6000)
         return false
       }
     },
@@ -357,8 +382,9 @@ export const useDraftState = create<DraftState>((set, get) => {
     startCountdown: (draftId) => {
       const draft = get().drafts[draftId]
       if (!draft || draft.status === 'sent' || IN_FLIGHT.includes(draft.status)) return
-      if (draft.to.length === 0) {
-        toast('Add at least one recipient before sending.', 'warning')
+      const validationError = sendValidationError(draft)
+      if (validationError) {
+        toast(validationError, 'warning')
         return
       }
       clearCountdownTimer(draftId)

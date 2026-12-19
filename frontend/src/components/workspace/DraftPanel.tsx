@@ -11,7 +11,7 @@ import { draftsForSession, useDraftState, useSelectedDraft } from '@/hooks/useDr
 import { useHealth } from '@/hooks/useHealth'
 import { forgetRuleByText } from '@/lib/localAdapter'
 import { audienceFor, audienceInfo, draftWasEdited, friendlyName } from '@/lib/status'
-import { cn, isValidEmail } from '@/lib/utils'
+import { cn } from '@/lib/utils'
 import { useAppStore } from '@/stores/useAppStore'
 import { toast } from '@/stores/useToastStore'
 
@@ -134,13 +134,6 @@ export function DraftPanel({ onClose }: DraftPanelProps) {
     } catch {
       toast('Could not copy — select the text manually.', 'warning')
     }
-  }
-
-  const handleSend = () => {
-    const all = [...draft.to, ...draft.cc, ...draft.bcc]
-    if (draft.to.length === 0) { toast('Add at least one To recipient before sending.', 'warning'); return }
-    if (all.some((email) => !isValidEmail(email))) { toast('Fix the highlighted recipient addresses before sending.', 'warning'); return }
-    startCountdown(draft.id)
   }
 
   const visibleRules = draft.learnedRules.filter((rule) => !forgotten.includes(rule.text))
@@ -369,7 +362,7 @@ export function DraftPanel({ onClose }: DraftPanelProps) {
             <>
               <button
                 type="button"
-                onClick={handleSend}
+                onClick={() => startCountdown(draft.id)}
                 disabled={draft.status === 'sending'}
                 className="inline-flex items-center gap-2 rounded-pill bg-ink px-6 py-2.5 text-[13px] font-medium text-paper transition-colors hover:bg-send-hover disabled:opacity-50"
               >

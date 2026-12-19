@@ -84,6 +84,10 @@ from backend.schemas import (
     ChatTurnRequest,
     ChatTurnResponse,
     ContactResolution,
+    CorpusStatistics,
+    DEFAULT_DRAFT_PROFILE_ID,
+    GlobalStyleCard,
+    StylometryMetrics,
     DispatchRequest,
     DispatchResponse,
     DraftRequest,
@@ -406,12 +410,12 @@ def _parse_chat_intent(
                 ],
                 "stream": False,
                 "format": _CHAT_INTENT_SCHEMA,
+                "think": False,
                 "options": {
                     "temperature": 0.2,
                     "top_p": 0.9,
                     "top_k": 20,
                     "num_ctx": settings.ollama_num_ctx,
-                    "think": True,  # deep reasoning for intent parsing
                 },
             },
             timeout=120,
@@ -430,6 +434,22 @@ def _parse_chat_intent(
     else:
         parsed["source"] = "ollama"
     return parsed
+
+def _default_draft_profile() -> UserStyleProfile:
+    """Temporary voice for review-only chat drafts before calibration."""
+    return UserStyleProfile(
+        profile_id=DEFAULT_DRAFT_PROFILE_ID,
+        created_at=datetime.now(timezone.utc),
+        deterministic_stylometry=StylometryMetrics(),
+        global_style_card=GlobalStyleCard(
+            formality="semi-formal", tone="clear and professional", directness="balanced",
+            vocabulary_level="standard-professional", sentence_structure="warm & conversational",
+            formatting_preferences=[], characteristic_phrases=[], source="heuristic",
+            sampled_email_count=0,
+        ),
+        corpus_statistics=CorpusStatistics(total_sent_emails=0, clean_emails_retained=0),
+    )
+
 
 def _fallback_draft(profile: UserStyleProfile, primary_name: str, intent_bullets: str) -> str:
     """Deterministic, clearly-labelled skeleton used only when the model is offline."""
@@ -889,6 +909,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if pending is None:
             raise HTTPException(status_code=404, detail="Pending draft not found.")
         profile = store.load_profile()
+        if profile is None and pending["profile_id"] == DEFAULT_DRAFT_PROFILE_ID:
+            profile = _default_draft_profile()
         if profile is None:
             raise HTTPException(status_code=409, detail="The sender style profile is unavailable.")
 
@@ -929,6 +951,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except DrafterUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if not revised["body"].strip():
+            raise HTTPException(status_code=503, detail="The model returned an empty revision. Your draft is unchanged.")
 
         request_data.update({
             "to": to_recipients,
@@ -1660,8 +1685,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         metrics = compute_stylometry(cleaned)
         try:
             global_style_card = QwenStyleProfiler(acc_settings).profile(cleaned, metrics)
-        except ProfilerUnavailable as exc:
-            raise HTTPException(status_code=503, detail=f"Local Qwen profiler unavailable: {exc}") from exc
+        except ProfilerUnavailable:
+            sample = QwenStyleProfiler.select_diverse_sample(cleaned)
+            global_style_card = QwenStyleProfiler._heuristic_profile(sample, metrics)
         profile = UserStyleProfile(
             profile_id=str(uuid.uuid4()),
             created_at=datetime.now(timezone.utc),
@@ -2906,37 +2932,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         audience_type = str(resolution_context["audience_type"])
         resolution_meta = dict(resolution_context["resolution_meta"])
-        draft_body: str | None = None
         draft_source = "model"
         if profile is None:
             review_reasons.append("no style profile built yet")
-        else:
-            try:
-                recipient_profiles = {}
-                for email in to_emails + cc_emails:
-                    recipient_profile = store.get_recipient_profile(email)
-                    if recipient_profile:
-                        recipient_profiles[email.lower()] = recipient_profile
-                draft_body = QwenDrafter(acc_settings).generate_draft(
-                    profile=profile,
-                    cleaned_emails=store.load_cleaned_emails(),
-                    intent_bullets=parsed["intent_bullets"],
-                    recipient_email=to_emails[0] if to_emails else None,
-                    incoming_context=None,
-                    cc_recipients=cc_emails,
-                    bcc_recipients=bcc_emails,
-                    recipient_profiles=recipient_profiles,
-                    context=resolution_context,
-                    author_display_name=(account.display_name if account else ""),
-                )
-            except DrafterUnavailable as exc:
-                draft_source = "fallback_template"
-                review_reasons.append(f"drafting model unavailable ({exc})")
-                draft_body = _fallback_draft(profile, _resolve_primary_name(to_res), parsed["intent_bullets"])
-            except Exception as exc:
-                draft_source = "fallback_template"
-                review_reasons.append(f"draft generation error ({exc})")
-                draft_body = _fallback_draft(profile, _resolve_primary_name(to_res), parsed["intent_bullets"])
+            profile = _default_draft_profile()
+        try:
+            recipient_profiles = {}
+            for email in to_emails + cc_emails:
+                recipient_profile = store.get_recipient_profile(email)
+                if recipient_profile:
+                    recipient_profiles[email.lower()] = recipient_profile
+            draft_body = QwenDrafter(acc_settings).generate_draft(
+                profile=profile,
+                cleaned_emails=store.load_cleaned_emails(),
+                intent_bullets=parsed["intent_bullets"],
+                recipient_email=to_emails[0] if to_emails else None,
+                incoming_context=None,
+                cc_recipients=cc_emails,
+                bcc_recipients=bcc_emails,
+                recipient_profiles=recipient_profiles,
+                context=resolution_context,
+                author_display_name=(account.display_name if account else ""),
+            )
+            if not draft_body or not draft_body.strip():
+                raise DrafterUnavailable("The model returned an empty draft.")
+        except DrafterUnavailable as exc:
+            draft_source = "fallback_template"
+            review_reasons.append(f"drafting model unavailable ({exc})")
+            draft_body = _fallback_draft(profile, _resolve_primary_name(to_res), parsed["intent_bullets"])
+        except Exception as exc:
+            draft_source = "fallback_template"
+            review_reasons.append(f"draft generation error ({exc})")
+            draft_body = _fallback_draft(profile, _resolve_primary_name(to_res), parsed["intent_bullets"])
 
         subject = parsed.get("subject_hint") or ""
         if parsed["action"] == "reply" and subject and not subject.lower().startswith("re:"):
@@ -2962,7 +2989,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 review_reasons.append(f"send error: {exc}")
 
         # Generate a draft_id for pending drafts so they can be approved later
-        draft_id = str(uuid.uuid4()) if not will_send else None
+        draft_id = str(uuid.uuid4()) if status == "PENDING_REVIEW" else None
 
         card = sessions.upsert_draft_card(
             session_id=session_id,
@@ -2990,7 +3017,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         card["review_reason"] = "; ".join(review_reasons)
 
         # If pending review, save to pending_drafts for approve-and-learn
-        if not will_send and draft_id and draft_body:
+        if draft_id is not None:
             import json
             recipient_profiles_data = {}
             for email in to_emails + cc_emails:
@@ -3020,7 +3047,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     """,
                     (
                         draft_id,
-                        profile.profile_id if profile else "",
+                        profile.profile_id,
                         json.dumps({
                             "to": to_emails,
                             "cc": cc_emails,

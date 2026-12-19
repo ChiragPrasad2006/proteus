@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from backend.config import Settings
-from backend.schemas import ApproveAndLearnRequest, ApproveAndLearnResponse, RecipientProfile, SendReceipt, UserStyleProfile
+from backend.schemas import DEFAULT_DRAFT_PROFILE_ID, ApproveAndLearnRequest, ApproveAndLearnResponse, RecipientProfile, SendReceipt, UserStyleProfile
 from backend.storage import ProfileStore
 
 
@@ -53,7 +53,7 @@ Retire any conflicting older rule when adding a new one."""
 
         # Load user profile
         profile = self.store.load_profile()
-        if not profile:
+        if not request.final_body.strip() or (not profile and profile_id != DEFAULT_DRAFT_PROFILE_ID):
             return ApproveAndLearnResponse(
                 status="FAILED",
                 extracted_rules=[],
@@ -65,7 +65,7 @@ Retire any conflicting older rule when adding a new one."""
 
         # Extract style rules using qwen3:8b deep reasoning
         rules = []
-        if diff.strip():
+        if profile and diff.strip():
             rules = self._extract_rules_from_diff(diff, request)
 
         # Apply rules to recipient profiles or global profile
@@ -156,21 +156,6 @@ Retire any conflicting older rule when adding a new one."""
             elif request_data.get("bcc") and len(request_data["bcc"]) >= 2:
                 audience_mode = "broadcast_bcc"
 
-            embedder = LocalEmbedder()
-            try:
-                embedder.load()
-            except Exception:
-                pass  # Embedder might already be loaded
-
-            vector_store = LanceDBVectorStore(self.settings)
-            vector_store.upsert_sent_email(
-                sent_email,
-                embedder,
-                audience_mode=audience_mode,
-                cc_count=len(request_data.get("cc", [])),
-                bcc_count=len(request_data.get("bcc", [])),
-            )
-
             # Mark the persisted review card as sent so reopening the session stays consistent.
             from backend.storage.chat_sessions import ChatSessionStore
 
@@ -188,6 +173,21 @@ Retire any conflicting older rule when adding a new one."""
                 audience_type=str(pending.get("audience_type") or audience_mode),
                 draft_id=request.draft_id,
             )
+
+            # Delivery is final. Optional search indexing must never turn it into a retry.
+            try:
+                embedder = LocalEmbedder()
+                embedder.load()
+                LanceDBVectorStore(self.settings).upsert_sent_email(
+                    sent_email,
+                    embedder,
+                    audience_mode=audience_mode,
+                    cc_count=len(request_data.get("cc", [])),
+                    bcc_count=len(request_data.get("bcc", [])),
+                )
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning("Sent email could not be indexed locally.")
 
             return ApproveAndLearnResponse(
                 status="SENT",

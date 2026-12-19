@@ -35,7 +35,7 @@ expect(/switchAccount/.test(api), 'api.ts must expose switchAccount')
 expect(/listContacts/.test(api), 'api.ts must expose listContacts')
 expect(/X-Account-ID/.test(api), 'api.ts must send X-Account-ID')
 
-const switcher = read('src/components/workspace/AccountSwitcher.tsx')
+const switcher = read('src/components/workspace/SessionRail.tsx')
 const storeState = read('src/stores/useAppStore.ts')
 expect(/setActiveAccount/.test(switcher), 'AccountSwitcher must select the requested account')
 expect(/switchAccount/.test(storeState), 'Account switching must update the backend account')
@@ -45,7 +45,7 @@ expect(/listContacts/.test(storeState), 'Account switching must reload contacts'
 expect(!/alert\(/.test(switcher), 'AccountSwitcher must not use alert()')
 
 const hero = read('src/components/landing/Hero.tsx')
-expect(/startGoogleSignIn/.test(hero), 'Hero must use shared startGoogleSignIn flow')
+expect(/startProviderSignIn/.test(hero), 'Hero must use shared startProviderSignIn flow')
 expect(fs.existsSync(path.join(root, 'src/components/auth/ConnectGmailModal.tsx')), 'Connect Gmail modal is missing')
 
 for (const file of files) {

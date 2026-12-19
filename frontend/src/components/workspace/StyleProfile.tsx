@@ -203,7 +203,9 @@ export function StyleProfile() {
     try {
       const result = await api.buildProfile(false, accountId)
       setStyleProfile(result)
-      toast('Style profile calibrated from your sent mail.', 'success')
+      toast(result.global_style_card.source === 'heuristic'
+        ? 'Saved a style profile from writing statistics.'
+        : 'Style profile calibrated from your sent mail.', 'success')
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not build the profile yet.', 'warning', 6000)
     } finally {
@@ -400,6 +402,20 @@ export function StyleProfile() {
           </div>
         ) : (
           <div className="flex-1 space-y-6 px-5 py-5">
+            {styleCard?.source === 'heuristic' ? (
+              <div className="rounded-card border border-ink-hairline bg-white/30 p-3">
+                <p className="text-[13px] font-medium">Calibrated from writing statistics</p>
+                <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">This profile uses patterns measured in your sent email. Recalibrate to try local model analysis again.</p>
+                <button
+                  type="button"
+                  onClick={() => void buildProfile()}
+                  disabled={building}
+                  className="mt-2 rounded-pill border border-ink-hairline px-3 py-1 text-[12px] hover:border-ink/50 disabled:opacity-50"
+                >
+                  {building ? 'Calibrating…' : 'Recalibrate voice'}
+                </button>
+              </div>
+            ) : null}
             {/* Stylometry fingerprint */}
             <section>
               <h3 className="font-mono text-[12px] uppercase tracking-[0.14em] text-ink-muted">Stylometry fingerprint</h3>

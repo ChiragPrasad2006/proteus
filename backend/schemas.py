@@ -104,6 +104,10 @@ class RecipientProfile(StrictModel):
     last_updated: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+# A staged chat draft may precede calibration. Never persist this as a learned profile.
+DEFAULT_DRAFT_PROFILE_ID = "uncalibrated-chat"
+
+
 class UserStyleProfile(StrictModel):
     profile_id: str
     created_at: datetime

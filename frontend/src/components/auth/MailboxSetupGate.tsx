@@ -1,3 +1,4 @@
+import { GmailAppPasswordField, GMAIL_PASSWORD_LENGTH } from '@/components/auth/GmailAppPasswordField'
 import { AlertCircle, Check, Copy, Lock, Loader2, Shield, Upload } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { ApiError, api } from '@/lib/api'
@@ -35,11 +36,11 @@ export function MailboxSetupGate({ notice, account, onConnected, onAccountCreate
 
   const connect = async (event: FormEvent) => {
     event.preventDefault()
-    if (!account) return
+    if (!account || busy || password.length !== GMAIL_PASSWORD_LENGTH) return
     setBusy(true)
     setError('')
     try {
-      const result = await api.connectAppPassword(password.replace(/\s+/g, ''), account.id)
+      const result = await api.connectAppPassword(password, account.id)
       onConnected(result.account)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Mailbox verification failed.')
@@ -165,15 +166,19 @@ export function MailboxSetupGate({ notice, account, onConnected, onAccountCreate
                   </li>
                 </ol>
                 <div className="mt-4 font-mono text-[12px] text-ink/65">IMAP: imap.gmail.com:993 · SMTP: smtp.gmail.com:465</div>
-                <label className="mt-3 block font-mono text-[12px] uppercase tracking-wider text-ink-muted">16-character App Password</label>
-                <input required type="password" value={password} onChange={(event) => setPassword(event.target.value.replace(/\s+/g, ''))} onPaste={(event) => { event.preventDefault(); setPassword(event.clipboardData.getData('text').replace(/\s+/g, '')) }} maxLength={16} className="mt-2 w-full rounded-[2px] border border-ink/20 bg-white/35 px-3 py-2 text-ink focus:border-ink/50 focus:outline-none" placeholder="xxxx xxxx xxxx xxxx" />
+                <GmailAppPasswordField
+                  value={password}
+                  disabled={busy}
+                  onChange={(value) => { setPassword(value); setError('') }}
+                  className="mt-2 w-full rounded-[2px] border border-ink/20 bg-white/35 px-3 py-2 text-ink focus:border-ink/50 focus:outline-none"
+                />
                 {error ? (
                   <div role="alert" className="mt-3 flex items-start gap-2 rounded-[2px] border border-ember-ink/50 bg-ember-ink/10 p-3 text-[12.5px] leading-relaxed text-ember-ink">
                     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>{error}</span>
                   </div>
                 ) : null}
-                <button disabled={busy || password.length !== 16} className="mt-5 inline-flex items-center gap-2 rounded-pill bg-ink px-5 py-2.5 text-sm font-medium text-paper disabled:opacity-50 hover:bg-ink/90">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{busy ? 'Verifying…' : 'Verify & Unlock Workspace'}</button>
+                <button disabled={busy || password.length !== GMAIL_PASSWORD_LENGTH} className="mt-5 inline-flex items-center gap-2 rounded-pill bg-ink px-5 py-2.5 text-sm font-medium text-paper disabled:opacity-50 hover:bg-ink/90">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}{busy ? 'Verifying…' : 'Verify & Unlock Workspace'}</button>
               </form>
             ) : (
               <form onSubmit={uploadCredentials} className="mt-4">
@@ -220,7 +225,8 @@ export function MailboxSetupGate({ notice, account, onConnected, onAccountCreate
                     >
                       Audience → Test Users ↗
                     </a>{' '}
-                    → click <strong>+ Add users</strong> → add your Gmail → <strong>Save</strong>.
+                    → click <strong>+ Add users</strong> → add <strong>{account.email}</strong> → <strong>Save</strong>.
+                    <span className="mt-1 block">If Google shows 403 access_denied while the app is in Testing, check that this address is a test user in the same project as your uploaded client.</span>
                   </li>
                   <li>
                     <span className="mr-2 font-mono text-[12px] text-ember-ink">04</span>

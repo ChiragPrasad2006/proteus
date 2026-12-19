@@ -188,32 +188,46 @@ function normalizeSessionSummary(value: unknown): Session {
   }
 }
 
+const missingChatDraftMessage = 'Proteus couldn’t prepare an email draft. Try asking again in chat.'
+
+function normalizeChatDraft(value: unknown, reviewReason: string): EmailDraft | null {
+  const raw = asRecord(value)
+  const draft = normalizeEmailDraft(raw, reviewReason)
+  if (draft.status === 'SENT') return draft.id ? draft : null
+  const draftId = asString(raw.draft_id ?? raw.id).trim()
+  return draftId && draft.body.trim() ? { ...draft, id: draftId } : null
+}
+
 export function normalizeChatSessionDetail(value: unknown): SessionDetailResponse {
   const raw = asRecord(value)
   const session = normalizeSessionSummary(raw.session)
-  const draftCards = Array.isArray(raw.draft_cards) ? raw.draft_cards : []
-  const drafts = draftCards.map((card) => normalizeEmailDraft(card, asString(asRecord(card).review_reason)))
+  const draftCards = Array.isArray(raw.draft_cards) ? raw.draft_cards.map(asRecord) : []
+  const cards = draftCards.map((rawCard) => ({
+    rawCard,
+    draft: normalizeChatDraft(rawCard, asString(rawCard.review_reason)),
+  }))
+  const drafts = cards.flatMap(({ draft }) => draft ? [draft] : [])
   const rawMessages = Array.isArray(raw.messages) ? raw.messages : []
   const messages = rawMessages.map((value): ChatMessage => {
     const message = asRecord(value)
     const metadata = asRecord(message.metadata)
     const messageId = asString(message.message_id ?? message.id)
     const cardId = asString(metadata.card_id ?? metadata.draft_id)
-    const card = draftCards.map(asRecord).find((candidate) =>
-      asString(candidate.card_id ?? candidate.draft_id ?? candidate.id) === cardId,
-    )
+    const card = cardId ? cards.find(({ rawCard }) =>
+      [rawCard.card_id, rawCard.draft_id, rawCard.id].includes(cardId),
+    ) : undefined
     const clarification = metadata.status === 'NEEDS_CLARIFICATION'
       ? { prompt: asString(message.content), candidates: [] }
       : null
     return {
       id: messageId,
       role: message.role === 'user' ? 'user' : 'assistant',
-      content: asString(message.content),
+      content: card && !card.draft ? missingChatDraftMessage : asString(message.content),
       createdAt: asString(message.created_at ?? message.createdAt),
       status: metadata.status === 'NEEDS_CLARIFICATION' ? 'NEEDS_CLARIFICATION' : 'done',
       reasoning: [],
       contacts: [],
-      draftId: card ? asString(card.draft_id ?? card.card_id ?? card.id) || null : null,
+      draftId: card?.draft?.id ?? null,
       clarification,
     }
   })
@@ -243,14 +257,15 @@ export function normalizeChatTurnResponse(value: unknown): ChatTurnResponse {
     .flatMap((resolution) => resolution.candidates)
     .map(normalizeRecipient)
   const assistantMessage = asString(raw.assistant_message ?? raw.assistantMessage)
-  const draftCard = raw.draft_card ?? raw.draftCard
+  const draftCard = normalizeChatDraft(raw.draft_card ?? raw.draftCard, reviewReason)
+  const missingDraft = (status === 'DRAFTED' || status === 'PENDING_REVIEW') && !draftCard
   return {
     session_id: asString(raw.session_id ?? raw.sessionId),
-    status,
-    assistant_message: assistantMessage,
+    status: missingDraft ? 'ERROR' : status,
+    assistant_message: missingDraft ? missingChatDraftMessage : assistantMessage,
     parsed: asRecord(raw.parsed),
     resolutions,
-    draft_card: draftCard ? normalizeEmailDraft(draftCard, reviewReason) : null,
+    draft_card: draftCard,
     review_reason: reviewReason,
     contacts,
     clarification: status === 'NEEDS_CLARIFICATION'
