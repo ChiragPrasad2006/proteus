@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from backend.storage.database import transaction
 
 
 def _now() -> str:
@@ -29,11 +30,6 @@ class ChatSessionStore:
         self._initialize()
 
     # --- plumbing -----------------------------------------------------------
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.sqlite_path)
-        connection.row_factory = sqlite3.Row
-        return connection
-
     @staticmethod
     def _ensure_column(connection: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
         """Idempotently add a column to a table if it does not already exist."""
@@ -43,7 +39,7 @@ class ChatSessionStore:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -108,7 +104,7 @@ class ChatSessionStore:
         """Create (or return an existing) chat session for an account."""
         session_id = session_id or str(uuid.uuid4())
         timestamp = _now()
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             existing = connection.execute(
                 "SELECT session_id FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -131,7 +127,7 @@ class ChatSessionStore:
         }
 
     def get_session_summary(self, session_id: str) -> dict[str, Any] | None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             row = connection.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -158,7 +154,7 @@ class ChatSessionStore:
 
     def list_sessions(self, account_id: str, limit: int = 50) -> list[dict[str, Any]]:
         """List an account's sessions: pinned first, then most-recently-updated."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM sessions
@@ -176,7 +172,7 @@ class ChatSessionStore:
         ``updated_at`` is intentionally left untouched: pinning is an ordering hint,
         not new conversation activity.
         """
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             cursor = connection.execute(
                 "UPDATE sessions SET pinned = ? WHERE session_id = ?",
                 (1 if pinned else 0, session_id),
@@ -184,7 +180,7 @@ class ChatSessionStore:
             return cursor.rowcount > 0
 
     def rename_session(self, session_id: str, title: str) -> None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 "UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?",
                 (title, _now(), session_id),
@@ -192,7 +188,7 @@ class ChatSessionStore:
 
     def update_session_title(self, session_id: str, title: str, is_custom: bool = False) -> None:
         """Update session title and optionally mark as custom."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 "UPDATE sessions SET title = ?, updated_at = ?, is_custom_title = ? WHERE session_id = ?",
                 (title, _now(), 1 if is_custom else 0, session_id),
@@ -215,7 +211,7 @@ class ChatSessionStore:
         """Append a message turn and bump the session's message count / updated_at."""
         message_id = message_id or str(uuid.uuid4())
         timestamp = _now()
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 """
                 INSERT INTO messages (message_id, session_id, role, content, created_at, metadata_json)
@@ -237,7 +233,7 @@ class ChatSessionStore:
         }
 
     def list_messages(self, session_id: str) -> list[dict[str, Any]]:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute(
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
                 (session_id,),
@@ -256,7 +252,7 @@ class ChatSessionStore:
 
     def get_recent_messages(self, session_id: str, limit: int = 8) -> list[dict[str, Any]]:
         """Return the last ``limit`` messages for conversation context."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute(
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (session_id, limit),
@@ -277,7 +273,7 @@ class ChatSessionStore:
 
     def set_pending_clarification(self, session_id: str, payload: dict[str, Any]) -> None:
         """Persist a pending clarification payload on the session."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 "UPDATE sessions SET pending_clarification_json = ?, updated_at = ? WHERE session_id = ?",
                 (json.dumps(payload), _now(), session_id),
@@ -285,7 +281,7 @@ class ChatSessionStore:
 
     def get_pending_clarification(self, session_id: str) -> dict[str, Any] | None:
         """Load the pending clarification payload for a session, if any."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             row = connection.execute(
                 "SELECT pending_clarification_json FROM sessions WHERE session_id = ?",
                 (session_id,),
@@ -298,7 +294,7 @@ class ChatSessionStore:
 
     def clear_pending_clarification(self, session_id: str) -> None:
         """Clear the pending clarification payload for a session."""
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 "UPDATE sessions SET pending_clarification_json = '{}', updated_at = ? WHERE session_id = ?",
                 (_now(), session_id),
@@ -324,7 +320,7 @@ class ChatSessionStore:
         card_id = card_id or str(uuid.uuid4())
         timestamp = _now()
         meta_json = json.dumps(resolution_meta) if resolution_meta is not None else None
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             existing = connection.execute(
                 "SELECT card_id, created_at FROM draft_cards WHERE card_id = ?", (card_id,)
             ).fetchone()
@@ -385,7 +381,7 @@ class ChatSessionStore:
         return self.get_draft_card(card_id)  # type: ignore[return-value]
 
     def update_draft_card_status(self, card_id: str, status: str, body: str | None = None) -> dict[str, Any] | None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             if body is None:
                 connection.execute(
                     "UPDATE draft_cards SET status = ?, updated_at = ? WHERE card_id = ?",
@@ -410,7 +406,7 @@ class ChatSessionStore:
         audience_type: str | None = None,
         resolution_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             row = connection.execute(
                 "SELECT card_id FROM draft_cards WHERE draft_id = ? ORDER BY updated_at DESC LIMIT 1",
                 (draft_id,),
@@ -450,7 +446,7 @@ class ChatSessionStore:
         The assistant message keeps its turn but loses the card reference, so a
         discarded draft stays discarded after a reload.
         """
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute(
                 "SELECT card_id, session_id FROM draft_cards WHERE draft_id = ?", (draft_id,)
             ).fetchall()
@@ -475,7 +471,7 @@ class ChatSessionStore:
         return True
 
     def latest_pending_draft_id(self, session_id: str) -> str | None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             row = connection.execute(
                 "SELECT draft_id FROM draft_cards WHERE session_id = ? AND status = 'PENDING_REVIEW' AND draft_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
                 (session_id,),
@@ -508,14 +504,14 @@ class ChatSessionStore:
         }
 
     def get_draft_card(self, card_id: str) -> dict[str, Any] | None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             row = connection.execute(
                 "SELECT * FROM draft_cards WHERE card_id = ?", (card_id,)
             ).fetchone()
         return self._card_row(row) if row else None
 
     def list_draft_cards(self, session_id: str) -> list[dict[str, Any]]:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute(
                 "SELECT * FROM draft_cards WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
                 (session_id,),
@@ -535,7 +531,7 @@ class ChatSessionStore:
         }
 
     def delete_session(self, session_id: str) -> bool:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             connection.execute("DELETE FROM draft_cards WHERE session_id = ?", (session_id,))
             cursor = connection.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))

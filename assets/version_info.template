@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(@NUMERIC@),
+    prodvers=(@NUMERIC@),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'Proteus'),
             StringStruct(u'FileDescription', u'Proteus — Local-First AI Email Agent'),
-            StringStruct(u'FileVersion', u'1.0.0.0'),
+            StringStruct(u'FileVersion', u'@FILE@'),
             StringStruct(u'InternalName', u'Proteus'),
             StringStruct(u'LegalCopyright', u'MIT License'),
             StringStruct(u'OriginalFilename', u'Proteus.exe'),
             StringStruct(u'ProductName', u'Proteus'),
-            StringStruct(u'ProductVersion', u'1.0.0'),
+            StringStruct(u'ProductVersion', u'@VERSION@'),
           ]
         )
       ]

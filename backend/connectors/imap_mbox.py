@@ -275,8 +275,9 @@ def email_message_to_raw(message: Message, fallback_id: str) -> RawSentEmail:
 class LocalMailFileConnector(BaseEmailConnector):
     """Extracts local Apple Mail, Thunderbird, or standard RFC 822 archives."""
 
-    def __init__(self, file_path: Path) -> None:
+    def __init__(self, file_path: Path, *, outbox_dir: Path | None = None) -> None:
         self.file_path = file_path
+        self.outbox_dir = outbox_dir or Path("local_user_data")
 
     def fetch_sent_emails(self, limit: int) -> list[RawSentEmail]:
         """Read a .mbox or .eml file without transmitting any contents."""
@@ -297,7 +298,7 @@ class LocalMailFileConnector(BaseEmailConnector):
         """Simulated local outbox sink for demo mode - writes to demo_outbox.jsonl."""
         import json
 
-        outbox_path = Path("local_user_data/demo_outbox.jsonl")
+        outbox_path = self.outbox_dir / "demo_outbox.jsonl"
         outbox_path.parent.mkdir(parents=True, exist_ok=True)
 
         message_id = make_msgid()

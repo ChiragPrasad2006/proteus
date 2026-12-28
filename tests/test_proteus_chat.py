@@ -14,7 +14,6 @@ Conventions match the rest of the suite: a ``tempfile`` Settings with
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import tempfile
 import unittest
@@ -274,21 +273,15 @@ class FirstRecipientGateTests(_ChatTestBase):
             recipient_profiles={},
         )
 
-        # The demo connector writes a relative outbox path; keep it inside the temp dir.
-        previous_cwd = os.getcwd()
-        os.chdir(self.temp_dir.name)
-        try:
-            approved = self.client.post(
-                "/api/email/approve-and-learn",
-                headers={"X-Account-ID": account_id},
-                json={
-                    "draft_id": draft_id,
-                    "final_subject": "Launch plan",
-                    "final_body": "Hi Manu,\n\nLaunch is on for Friday. Thanks.",
-                },
-            )
-        finally:
-            os.chdir(previous_cwd)
+        approved = self.client.post(
+            "/api/email/approve-and-learn",
+            headers={"X-Account-ID": account_id},
+            json={
+                "draft_id": draft_id,
+                "final_subject": "Launch plan",
+                "final_body": "Hi Manu,\n\nLaunch is on for Friday. Thanks.",
+            },
+        )
 
         self.assertEqual(approved.status_code, 200, approved.text)
         payload = approved.json()
@@ -300,7 +293,7 @@ class FirstRecipientGateTests(_ChatTestBase):
             recipient = store.get_recipient_profile("manu@expano.in")
             self.assertIsNotNone(recipient)
             self.assertGreaterEqual(recipient.sent_count, 1)
-            self.assertTrue((Path(self.temp_dir.name) / "local_user_data" / "demo_outbox.jsonl").is_file())
+            self.assertTrue((account_settings.local_user_data_dir / "demo_outbox.jsonl").is_file())
 
 
 class ContactPersistenceTests(_ChatTestBase):

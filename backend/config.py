@@ -63,15 +63,15 @@ class Settings:
         )
     )
 
-    # HF_HOME override to keep large caches on D: drive
     hf_home: Path = field(
-        default_factory=lambda: _path_from_env("HF_HOME", Path("D:/huggingface_cache"))
+        default_factory=lambda: _path_from_env("HF_HOME", Path.home() / ".cache" / "huggingface")
     )
 
     # LanceDB vector store
     lancedb_dir: Path = field(
         default_factory=lambda: _path_from_env(
-            "EMAIL_WRITER_LANCEDB_DIR", PROJECT_ROOT / "local_user_data" / "lancedb"
+            "EMAIL_WRITER_LANCEDB_DIR",
+            _path_from_env("EMAIL_WRITER_LOCAL_DATA_DIR", PROJECT_ROOT / "local_user_data") / "lancedb"
         )
     )
 

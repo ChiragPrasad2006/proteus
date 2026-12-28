@@ -1,0 +1,135 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version from VERSION, optionally prefixed with v
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /VERSION
+            /LICENSE
+            /launcher.py
+            /Proteus.spec
+            /requirements.txt
+            /assets/
+            /backend/
+            /mcp_server/
+            /installer/
+            /scripts/
+            /frontend/
+            /tests/
+            !/tests/test_phase1.py
+            /eval/*.py
+            /eval/*.json
+
+      - name: Validate version and selected ref
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.?[0-9]+)?)?$') {
+            throw "Invalid VERSION: $version"
+          }
+          $tag = "v$version"
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:REQUESTED_VERSION -cnotin @($version, $tag)) {
+              throw "Requested version must match $version"
+            }
+            if ($env:GITHUB_REF -cnotin @('refs/heads/main', "refs/tags/$tag")) {
+              throw "Select main or the matching tag $tag"
+            }
+          } elseif ($env:GITHUB_REF -cne "refs/tags/$tag") {
+            throw "Expected tag $tag"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install CPU dependencies and PyInstaller
+        run: python -m pip install -r scripts/requirements-release.txt
+      - name: Install Inno Setup
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+
+      - name: Prepare pinned MiniLM weights
+        run: python scripts/prepare_model.py
+      - name: Run offline pytest suite
+        run: .\scripts\test_offline.ps1 -PythonExe (Get-Command python).Source
+      - name: Lint and build frontend
+        run: |
+          npm --prefix frontend ci
+          if ($LASTEXITCODE) { throw "npm ci failed" }
+          npm --prefix frontend run lint
+          if ($LASTEXITCODE) { throw "Frontend lint failed" }
+          npm --prefix frontend run build
+      - name: Build installer and portable archive
+        run: .\scripts\build_installer.ps1 -PythonExe (Get-Command python).Source -SkipFrontend
+      - name: Verify clean PATH, MCP, HTTP and release assets
+        run: python scripts/smoke_release.py
+
+      - name: Check remote tag and existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ref = "refs/tags/$env:TAG"
+          $refs = @(git ls-remote origin $ref "$ref^{}")
+          if ($LASTEXITCODE) { throw "Could not verify remote tag" }
+          if ($refs) {
+            # Annotated tags have a second, peeled ref pointing at the commit.
+            $commit = ($refs[-1] -split '\s+')[0]
+            if ($commit -ne $env:GITHUB_SHA) { throw "$ref points to another commit" }
+          } elseif ($env:GITHUB_REF -eq $ref) {
+            throw "$ref was deleted during the build"
+          }
+          $releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | .tag_name'
+          if ($LASTEXITCODE) { throw "Could not inspect releases" }
+          if ($releases -contains $env:TAG) { throw "Release $env:TAG already exists" }
+
+      - name: Publish verified assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            release/Proteus-Setup-${{ steps.version.outputs.tag }}-win64.exe
+            release/Proteus-Setup-win64.exe
+            release/Proteus-Portable-${{ steps.version.outputs.tag }}-win64.zip
+            release/Proteus-Portable-win64.zip
+            release/SHA256SUMS.txt

@@ -32,6 +32,8 @@ from typing import Any
 import httpx
 from pydantic import StrictBool
 
+from .version import VERSION
+
 try:  # mcp >= 2.0 renamed FastMCP -> MCPServer
     from mcp.server.mcpserver import MCPServer as _McpServer
 except ModuleNotFoundError:  # pragma: no cover - mcp 1.x layout
@@ -127,7 +129,7 @@ def _request(
     return body
 
 
-mcp = _McpServer("proteus")
+mcp = _McpServer("proteus", version=VERSION)
 
 
 @mcp.tool()

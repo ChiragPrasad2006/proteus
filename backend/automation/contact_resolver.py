@@ -19,6 +19,7 @@ from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from backend.storage.database import transaction
 from backend.schemas import CleanedSentEmail, RawSentEmail
 
 # A candidate must score at least this high (0..1) to be considered a match.
@@ -111,13 +112,8 @@ class ContactResolver:
         self._load_cache()
 
     # --- schema -------------------------------------------------------------
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.sqlite_path)
-        connection.row_factory = sqlite3.Row
-        return connection
-
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS contacts (
@@ -149,7 +145,7 @@ class ContactResolver:
         )
 
     def _load_cache(self) -> None:
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             rows = connection.execute("SELECT * FROM contacts").fetchall()
         self._cache = {row["email"].lower(): self._row_to_contact(row) for row in rows}
 
@@ -179,7 +175,7 @@ class ContactResolver:
                 if alias not in contact.aliases:
                     contact.aliases.append(alias)
 
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.execute(
                 """
                 INSERT OR REPLACE INTO contacts
@@ -224,7 +220,7 @@ class ContactResolver:
         kept as aliases; a missing display name is derived from the local-part.
         """
         if reset:
-            with self._connect() as connection:
+            with transaction(self.sqlite_path, rows=True) as connection:
                 connection.execute("DELETE FROM contacts")
             self._cache = {}
 
@@ -294,7 +290,7 @@ class ContactResolver:
             )
             for c in self._cache.values()
         ]
-        with self._connect() as connection:
+        with transaction(self.sqlite_path, rows=True) as connection:
             connection.executemany(
                 """
                 INSERT OR REPLACE INTO contacts

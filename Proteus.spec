@@ -17,50 +17,63 @@ if sys.version_info[:3] == (3, 10, 0):
             yield (i, op, arg)
     dis._unpack_opargs = _fixed_unpack_opargs
 
+from pathlib import PurePath
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+
+# Transformers discovers lazy exports by inspecting its source tree. Include
+# module sources, but leave training frameworks and GPU libraries out.
+datas = [
+    ('VERSION', '.'),
+    ('assets/proteus.ico', 'assets'),
+    ('assets/Apache-2.0.txt', 'models/all-MiniLM-L12-v2'),
+    ('frontend/dist', 'frontend/dist'),
+    ('backend/fixtures/demo_sent_emails.json', 'backend/fixtures'),
+    ('mcp_server/SKILL.md', 'mcp_server'),
+    ('build/all-MiniLM-L12-v2', 'models/all-MiniLM-L12-v2'),
+]
+datas += collect_data_files('kernels')
+datas += collect_data_files('transformers', include_py_files=True)
+datas += collect_data_files('sentence_transformers', include_py_files=True)
+for package in ('torch', 'sentence-transformers', 'transformers', 'lancedb', 'mcp', 'scikit-learn'):
+    datas += copy_metadata(package)
+
 a = Analysis(
     ['launcher.py'],
-    pathex=[],
-    binaries=[],
-    datas=[
-        ('mcp_server/SKILL.md', 'mcp_server'),
-    ],
+    datas=datas,
     hiddenimports=[
-        'mcp',
-        'mcp.server.fastmcp',
-        'mcp.server.mcpserver',
-        'httpx',
-        'anyio',
-        'mcp_server',
-        'mcp_server.proteus_mcp',
+        'backend.main', 'mcp_server.proteus_mcp', 'uvicorn', 'fastapi',
+        'cryptography', 'lancedb', 'sentence_transformers',
+        'transformers.models.auto.modeling_auto', 'transformers.models.bert.modeling_bert',
+        'transformers.models.bert.tokenization_bert', 'transformers.models.auto.tokenization_auto',
+        'sklearn.metrics.pairwise', 'scipy.spatial.distance',
     ],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    optimize=0,
+    excludes=[
+        'tests', 'eval', 'local_user_data', 'pytest', 'IPython', 'tkinter',
+        'torchvision', 'torchaudio', 'torchao', 'bitsandbytes', 'triton',
+        'datasets', 'trl', 'peft', 'accelerate', 'tensorboard', 'matplotlib',
+    ],
 )
-pyz = PYZ(a.pure)
 
+def include_file(entry):
+    path = PurePath(entry[0].lower())
+    if set(path.parts) & {'__pycache__', 'tests', 'eval', 'local_user_data'}:
+        return False
+    # The transformers hook collects metadata even for excluded training
+    # libraries. Its presence makes sentence-transformers try to import them.
+    if path.parts[0].endswith('.dist-info') and path.parts[0].split('-')[0] in {
+        'datasets', 'peft', 'accelerate', 'bitsandbytes', 'trl', 'triton',
+        'torchvision', 'torchaudio', 'torchao',
+    }:
+        return False
+    return not (path.suffix == '.dll' and path.name.startswith(
+        ('cuda', 'cudnn', 'cublas', 'cufft', 'curand', 'cusolver', 'cusparse',
+         'nvrtc', 'nvjitlink', 'torch_cuda', 'c10_cuda')))
+
+a.datas = list(filter(include_file, a.datas))
+a.binaries = list(filter(include_file, a.binaries))
+pyz = PYZ(a.pure)
 exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name='Proteus',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    version='assets/version_info.txt',
-    icon=['assets/proteus.ico'],
+    pyz, a.scripts, [], exclude_binaries=True, name='Proteus',
+    console=True, upx=False, icon='assets/proteus.ico', version='assets/version_info.txt',
 )
+coll = COLLECT(exe, a.binaries, a.datas, name='Proteus', upx=False)

@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import sys
 import threading
 import uuid
@@ -41,6 +40,7 @@ from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from backend.storage.database import transaction
 from backend.automation.contact_resolver import ContactResolver
 from backend.config import Settings
 from backend.generation import DrafterUnavailable, QwenDrafter
@@ -286,12 +286,12 @@ def _find_skill_md() -> Path:
     """Locate ``mcp_server/SKILL.md`` for source and frozen (PyInstaller) runs."""
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        candidates.append(exe_dir / "mcp_server" / "SKILL.md")
-        candidates.append(exe_dir.parent / "mcp_server" / "SKILL.md")
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             candidates.append(Path(meipass) / "mcp_server" / "SKILL.md")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "mcp_server" / "SKILL.md")
+        candidates.append(exe_dir.parent / "mcp_server" / "SKILL.md")
     else:
         candidates.append(Path(__file__).resolve().parents[1] / "mcp_server" / "SKILL.md")
     for candidate in candidates:
@@ -305,7 +305,7 @@ def build_mcp_client_config() -> dict[str, Any]:
     api_url = WORKSPACE_BASE_URL
     frozen = bool(getattr(sys, "frozen", False))
     repo_root = Path(__file__).resolve().parents[1]
-    dist_exe = repo_root / "dist" / "Proteus.exe"
+    dist_exe = repo_root / "dist" / "Proteus" / "Proteus.exe"
 
     exe_path: Path | None = None
     if frozen:
@@ -467,7 +467,7 @@ def create_mcp_router(
     ) -> str:
         """Persist a draft into ``pending_drafts`` (schema owned by ProfileStore)."""
         draft_id = str(uuid.uuid4())
-        with sqlite3.connect(acc_settings.sqlite_path) as connection:
+        with transaction(acc_settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO pending_drafts (draft_id, profile_id, request_json, draft, created_at,

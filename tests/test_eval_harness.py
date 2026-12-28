@@ -94,7 +94,8 @@ class TestSeedCorpus(unittest.TestCase):
 
     def test_timestamps_span_range(self):
         """Verify timestamps cover recent (5-45 days) and stale (150-300 days)."""
-        now = datetime.now(timezone.utc)
+        # Measure ages at the synthetic corpus snapshot, independent of CI date.
+        now = datetime(2026, 11, 27, tzinfo=timezone.utc)
         recent_count = 0
         stale_count = 0
         for e in self.corpus["historical_emails"]:

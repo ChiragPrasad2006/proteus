@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from backend.storage.database import transaction
 from backend.config import Settings
 from backend.schemas import CleanedSentEmail, CorpusStatistics, RawSentEmail, RecipientProfile, UserStyleProfile
 
@@ -33,7 +34,7 @@ class ProfileStore:
 
     def _initialize_sqlite(self) -> None:
         """Create a body-free metadata index for Tier 2 retrieval preparation."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS email_metadata (
@@ -137,7 +138,7 @@ class ProfileStore:
 
     def _index_messages(self, kind: str, records: Sequence[RawSentEmail | CleanedSentEmail]) -> None:
         """Refresh searchable metadata while keeping full personal text in local JSONL only."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute("DELETE FROM email_metadata WHERE kind = ?", (kind,))
             connection.executemany(
                 """
@@ -226,7 +227,7 @@ class ProfileStore:
     # Recipient profile management
     def get_recipient_profile(self, recipient_email: str) -> RecipientProfile | None:
         """Load a recipient profile from SQLite."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             cursor = connection.execute(
                 """
                 SELECT recipient_email, recipient_domain, relationship_tier, preferred_greeting,
@@ -251,7 +252,7 @@ class ProfileStore:
 
     def list_recipient_profiles(self) -> list[RecipientProfile]:
         """Return every recipient profile of the active account (alphabetical)."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             rows = connection.execute(
                 """
                 SELECT recipient_email, recipient_domain, relationship_tier, preferred_greeting,
@@ -343,13 +344,13 @@ class ProfileStore:
         if profile is not None:
             profile.global_learned_rules = []
             self.save_profile(profile)
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute("UPDATE recipient_profiles SET learned_rules_json = '[]'")
 
     def upsert_recipient_profile(self, profile: RecipientProfile) -> None:
         """Insert or update a recipient profile in SQLite."""
         import json
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT OR REPLACE INTO recipient_profiles
@@ -370,7 +371,7 @@ class ProfileStore:
 
     def increment_recipient_sent_count(self, recipient_email: str, greeting: str = "") -> int:
         """Increment sent count for a recipient and optionally update preferred greeting."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             cursor = connection.execute(
                 "SELECT sent_count, preferred_greeting FROM recipient_profiles WHERE recipient_email = ?",
                 (recipient_email.lower(),),
@@ -425,7 +426,7 @@ class ProfileStore:
     def save_profile(self, profile: UserStyleProfile) -> Path:
         """Persist the merged deterministic and model-derived profile locally."""
         self._atomic_write(self.settings.profile_path, profile.model_dump_json(indent=2))
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT OR REPLACE INTO profile_metadata (profile_id, created_at, clean_email_count)
@@ -447,7 +448,7 @@ class ProfileStore:
 
     def load_pending_draft(self, draft_id: str) -> dict[str, Any] | None:
         """Load a pending draft from SQLite."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             cursor = connection.execute(
                 """SELECT draft_id, profile_id, request_json, draft, created_at,
                           recipient_profiles_json, audience_type, resolution_meta_json
@@ -486,7 +487,7 @@ class ProfileStore:
             updates.append("resolution_meta_json = ?")
             values.append(json.dumps(resolution_meta))
         values.append(draft_id)
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             cursor = connection.execute(
                 f"UPDATE pending_drafts SET {', '.join(updates)} WHERE draft_id = ?",
                 values,
@@ -495,7 +496,7 @@ class ProfileStore:
 
     def delete_pending_draft(self, draft_id: str) -> bool:
         """Delete a pending draft after approval."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             cursor = connection.execute("DELETE FROM pending_drafts WHERE draft_id = ?", (draft_id,))
             return cursor.rowcount > 0
 
@@ -512,7 +513,7 @@ class ProfileStore:
 
         safe_audience = audience_type if audience_type in ("1on1_private", "group_cc", "broadcast_bcc") else "1on1_private"
         ts = created_at or datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO pilot_events (event_id, event_type, audience_type, draft_id, created_at)
@@ -546,7 +547,7 @@ class ProfileStore:
         logged_generated_ids: set[str] = set()
         logged_sent_ids: set[str] = set()
 
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             rows = connection.execute(
                 "SELECT event_type, audience_type, draft_id, created_at FROM pilot_events"
             ).fetchall()
@@ -597,7 +598,7 @@ class ProfileStore:
 
         # Read-only inspection of chat_sessions.sqlite3 if present
         if chat_sessions_path is not None and Path(chat_sessions_path).is_file():
-            with sqlite3.connect(chat_sessions_path) as s_conn:
+            with transaction(chat_sessions_path) as s_conn:
                 for table, cols in (
                     ("sessions", "created_at, updated_at"),
                     ("messages", "created_at"),
@@ -656,7 +657,7 @@ class ProfileStore:
 
     def get_initial_sync_state(self) -> dict[str, Any]:
         """Return the account-scoped first-launch sync progress state."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             row = connection.execute(
                 """
                 SELECT initial_sync_completed, stage, sent_processed, sent_total,
@@ -703,7 +704,7 @@ class ProfileStore:
             "last_synced_at": str(fields.get("last_synced_at", current["last_synced_at"])),
             "error": str(fields.get("error", current["error"])),
         }
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO initial_sync_state (
@@ -748,7 +749,7 @@ class ProfileStore:
 
     def get_mcp_settings(self) -> dict[str, Any]:
         """Return this account's MCP send policy and Black Box flag."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             row = connection.execute(
                 "SELECT send_policy, black_box_mode, updated_at FROM mcp_settings WHERE id = 1"
             ).fetchone()
@@ -782,7 +783,7 @@ class ProfileStore:
         if send_policy is not None and send_policy not in self.MCP_SEND_POLICIES:
             raise ValueError(f"Unsupported send_policy: {send_policy!r}")
         mode = None if black_box_mode is None else int(bool(black_box_mode))
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO mcp_settings (id, send_policy, black_box_mode, updated_at)
@@ -818,7 +819,7 @@ class ProfileStore:
             count = max(0, int(recipient_count))
         except (TypeError, ValueError):
             count = 0
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO mcp_audit_log (
@@ -845,7 +846,7 @@ class ProfileStore:
             safe_limit = max(1, min(500, int(limit)))
         except (TypeError, ValueError):
             safe_limit = 50
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
@@ -864,7 +865,7 @@ class ProfileStore:
         email = (recipient_email or "").strip().lower()
         if not email:
             return False
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             row = connection.execute(
                 """
                 SELECT 1 FROM recipient_profiles
@@ -878,7 +879,7 @@ class ProfileStore:
     def save_inbox_threads_cache(self, threads: Sequence[dict[str, Any]]) -> int:
         """Cache read-only inbox thread summaries locally for instant workspace loading."""
         now = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             connection.execute("DELETE FROM inbox_threads_cache")
             connection.executemany(
                 """
@@ -900,7 +901,7 @@ class ProfileStore:
 
     def load_inbox_threads_cache(self, limit: int = 25) -> list[dict[str, Any]]:
         """Return locally cached inbox thread summaries ordered by recency."""
-        with sqlite3.connect(self.settings.sqlite_path) as connection:
+        with transaction(self.settings.sqlite_path) as connection:
             rows = connection.execute(
                 """
                 SELECT summary_json

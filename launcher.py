@@ -30,19 +30,12 @@ try:
 except ImportError:
     HAS_PSUTIL = False
 
-# Configuration
-# When frozen by PyInstaller (--onefile), __file__ points into the temporary
-# _MEI extraction directory, which is wiped on exit. The real application root
-# is the directory containing the frozen executable (sys.executable).
-if getattr(sys, "frozen", False):
-    APP_ROOT = Path(sys.executable).resolve().parent
-else:
-    APP_ROOT = Path(__file__).resolve().parent
+FROZEN = getattr(sys, "frozen", False)
+APP_ROOT = Path(sys.executable if FROZEN else __file__).resolve().parent
 
 VENV_PYTHON = Path(r"D:\\MLops\\.venv\\Scripts\\python.exe")
 # Use full path to npm to avoid PATH issues in frozen executable
 NPM_CMD = Path(r"C:\\Program Files\\nodejs\\npm.cmd")
-BACKEND_MODULE = "backend.main:app"
 BACKEND_HOST = "127.0.0.1"
 BACKEND_PORT = 8000
 FRONTEND_DIR = APP_ROOT / "frontend"
@@ -143,19 +136,25 @@ def cleanup_stale_ports() -> None:
         log("  No stale listeners found on ports 8000 or 5173")
 
 
+def resolve_data_dir() -> Path:
+    if not FROZEN or (APP_ROOT / "portable.flag").is_file():
+        return APP_ROOT / "local_user_data"
+    local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return local_app_data / "Proteus" / "local_user_data"
+
+
 def setup_environment() -> None:
     """Set up environment variables."""
-    # HF_HOME on D: drive if available
-    if Path("D:\\").exists():
-        os.environ["HF_HOME"] = r"D:\huggingface_cache"
-        log(f"HF_HOME set to D:\\huggingface_cache")
-    else:
-        log("D:\\ drive not found, using default HF cache location")
-
-    # Local data directory
-    local_data_dir = APP_ROOT / "local_user_data"
+    local_data_dir = resolve_data_dir()
     local_data_dir.mkdir(parents=True, exist_ok=True)
     os.environ["EMAIL_WRITER_LOCAL_DATA_DIR"] = str(local_data_dir)
+    if FROZEN:
+        os.environ["EMAIL_WRITER_LANCEDB_DIR"] = str(local_data_dir / "lancedb")
+        os.environ["HF_HOME"] = str(local_data_dir / "huggingface")
+    elif Path("D:/").exists():
+        os.environ.setdefault("HF_HOME", "D:/huggingface_cache")
+    else:
+        os.environ.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
     # The packaged launcher serves the built SPA from FastAPI on port 8000;
     # OAuth callbacks must not redirect to Vite's development port 5173.
     os.environ["FRONTEND_URL"] = f"http://{BACKEND_HOST}:{BACKEND_PORT}"
@@ -268,7 +267,15 @@ def ensure_ollama() -> bool:
             )
             log("Ollama server started in background")
         except FileNotFoundError:
-            log("ERROR: 'ollama' command not found. Please install Ollama from https://ollama.ai")
+            message = (
+                "Install Ollama from https://ollama.com/download/windows, "
+                "start Ollama, then reopen Proteus."
+            )
+            log(message)
+            if FROZEN and sys.platform == "win32":
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(None, message, "Proteus", 0x30)
             return False
         except Exception as e:
             log(f"ERROR: Failed to start Ollama: {e}")
@@ -412,30 +419,12 @@ def start_backend() -> bool:
     log("[4/5] Starting FastAPI Backend...")
     log("=" * 60)
 
-    if not VENV_PYTHON.exists():
-        log(f"ERROR: Python not found at {VENV_PYTHON}")
-        log("Please verify the virtual environment path")
-        return False
-
-    # Verify the backend package actually lives under the resolved app root.
-    # In a frozen build APP_ROOT is the executable's directory; if backend/
-    # is missing there, uvicorn cannot import "backend.main:app".
-    backend_dir = APP_ROOT / "backend"
-    if not backend_dir.is_dir():
-        log(f"ERROR: Backend directory not found at {backend_dir}")
-        log(f"Application root resolved to: {APP_ROOT}")
-        log("Expected the 'backend' package to be alongside the executable")
-        return False
-
-    # Make sure the backend package is importable by uvicorn regardless of cwd.
-    backend_env = os.environ.copy()
-    backend_env["PYTHONPATH"] = str(APP_ROOT)
-
-    # Start uvicorn
-    backend_process = run_cmd([
-        str(VENV_PYTHON), "-m", "uvicorn", BACKEND_MODULE,
-        "--host", BACKEND_HOST, "--port", str(BACKEND_PORT)
-    ], cwd=APP_ROOT, env=backend_env)
+    if FROZEN:
+        command = [sys.executable, "--backend"]
+    else:
+        python = VENV_PYTHON if VENV_PYTHON.is_file() else Path(sys.executable)
+        command = [str(python), str(APP_ROOT / "launcher.py"), "--backend"]
+    backend_process = run_cmd(command, cwd=APP_ROOT)
 
     # Wait for health endpoint with model check
     success, data = wait_for_url(HEALTH_ENDPOINT, max_wait=120, interval=3.0, check_json=True)
@@ -525,9 +514,23 @@ def _run_mcp_stdio(argv: list[str]) -> None:
 
 def main() -> int:
     """Main entry point."""
+    if sys.platform == "win32":
+        import multiprocessing
+
+        multiprocessing.freeze_support()
+
     if "--mcp" in sys.argv[1:]:
         # stdio MCP mode: zero stdout output; no banner, backend, or browser.
         _run_mcp_stdio(sys.argv[1:])
+        return 0
+
+    if "--backend" in sys.argv[1:]:
+        setup_environment()
+        import uvicorn
+
+        from backend.main import app
+
+        uvicorn.run(app, host=BACKEND_HOST, port=BACKEND_PORT)
         return 0
 
     # Register cleanup handlers
@@ -542,8 +545,11 @@ def main() -> int:
     print("=" * 60)
     print()
 
-    # Step 0: Pre-flight port cleanup
-    cleanup_stale_ports()
+    # Reuse a running instance without terminating unrelated listeners.
+    healthy, data = check_url(HEALTH_ENDPOINT)
+    if healthy and data and data.get("status") == "ok" and "version" in data:
+        open_browser()
+        return 0
 
     # Step 1: Environment
     log("=" * 60)
@@ -555,7 +561,7 @@ def main() -> int:
     log("=" * 60)
     log("[2/5] Building frontend (production)...")
     log("=" * 60)
-    if not build_frontend():
+    if not FROZEN and not build_frontend():
         log("FATAL: Frontend build failed")
         return 1
 
@@ -599,4 +605,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        print(f"Proteus could not start: {exc}", file=sys.stderr)
+        sys.exit(1)

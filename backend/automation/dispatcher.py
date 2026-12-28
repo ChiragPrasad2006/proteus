@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from backend.storage.database import transaction
 from backend.connectors import (
     BaseEmailConnector,
     ConnectorError,
@@ -70,11 +70,12 @@ class Dispatcher:
                 port=int(credentials.get("port", 993)),
             )
         if provider == "demo":
-            return LocalMailFileConnector(Path("local_user_data/demo_outbox.jsonl"))
+            outbox_dir = self.settings.local_user_data_dir
+            return LocalMailFileConnector(outbox_dir / "demo_outbox.jsonl", outbox_dir=outbox_dir)
         path = file_path or credentials.get("file_path")
         if not path:
             raise ConnectorError("mbox requires file_path or credentials.file_path.")
-        return LocalMailFileConnector(Path(path).expanduser())
+        return LocalMailFileConnector(Path(path).expanduser(), outbox_dir=self.settings.local_user_data_dir)
 
     def connector_for_provider(self, provider: str) -> BaseEmailConnector:
         """Return an injected account-aware connector when supplied, otherwise provider defaults."""
@@ -281,7 +282,7 @@ class Dispatcher:
     ) -> None:
         """Save a pending draft to SQLite for later approval."""
         import json
-        with sqlite3.connect(self.store.settings.sqlite_path) as connection:
+        with transaction(self.store.settings.sqlite_path) as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pending_drafts (
@@ -311,7 +312,7 @@ class Dispatcher:
 
     def load_pending_draft(self, draft_id: str) -> dict[str, Any] | None:
         """Load a pending draft from SQLite."""
-        with sqlite3.connect(self.store.settings.sqlite_path) as connection:
+        with transaction(self.store.settings.sqlite_path) as connection:
             cursor = connection.execute(
                 "SELECT draft_id, profile_id, request_json, draft, created_at, recipient_profiles_json FROM pending_drafts WHERE draft_id = ?",
                 (draft_id,),
@@ -331,13 +332,12 @@ class Dispatcher:
 
     def delete_pending_draft(self, draft_id: str) -> bool:
         """Delete a pending draft after approval."""
-        with sqlite3.connect(self.store.settings.sqlite_path) as connection:
+        with transaction(self.store.settings.sqlite_path) as connection:
             cursor = connection.execute("DELETE FROM pending_drafts WHERE draft_id = ?", (draft_id,))
             return cursor.rowcount > 0
 
 
 # Import needed modules
-import sqlite3
 from datetime import datetime, timezone
 from email.utils import make_msgid
 from backend.schemas import CleanedSentEmail

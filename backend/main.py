@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import secrets
-import sqlite3
 import subprocess
 import time
 import uuid
@@ -28,9 +27,11 @@ SPA_NO_CACHE_HEADERS = {
     "Expires": "0",
 }
 
+from backend.storage.database import transaction
 from backend.automation import Dispatcher, StyleLearner
 from backend.automation.contact_resolver import Contact, ContactResolver
 from backend.config import Settings
+from mcp_server.version import VERSION
 from backend.auth import (
     build_outlook_auth_url,
     build_zoho_auth_url,
@@ -600,14 +601,11 @@ def _gpu_status() -> dict[str, Any]:
 
 def _sentence_transformer_cache_status(settings: Settings) -> dict[str, Any]:
     """Check cache presence only: health checks must never trigger a model download."""
-    hub_model_dir = Path.home() / ".cache" / "huggingface" / "hub" / "models--sentence-transformers--all-MiniLM-L12-v2"
-    ready = hub_model_dir.exists() or settings.sentence_transformer_cache_dir.exists() and any(
-        settings.sentence_transformer_cache_dir.iterdir()
-    )
+    embedder = LocalEmbedder(cache_dir=settings.hf_home)
     return {
         "model": settings.sentence_transformer_model,
-        "cache_ready": ready,
-        "cache_dir": str(settings.sentence_transformer_cache_dir),
+        "cache_ready": embedder.is_model_cached(),
+        "cache_dir": str(embedder.model_dir if embedder.model_dir.is_dir() else settings.hf_home),
     }
 
 
@@ -646,7 +644,7 @@ def _connector_from_request(request: OnboardingRequest, settings: Settings):
     path = request.file_path or credentials.get("file_path")
     if not path:
         raise ConnectorError("mbox requires file_path or credentials.file_path.")
-    return LocalMailFileConnector(Path(path).expanduser())
+    return LocalMailFileConnector(Path(path).expanduser(), outbox_dir=settings.local_user_data_dir)
 
 
 def _clean_and_persist(raw_records: list[RawSentEmail], store: ProfileStore, settings: Settings) -> OnboardingStatus:
@@ -760,14 +758,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         runtime_settings.ensure_local_directories()
-        if embedder is not None:
-            try:
-                embedder.load()
-            except Exception:
-                pass
+        # Load the embedding model on first use, after the UI is available.
         yield
 
-    app = FastAPI(title="Personalized AI Email Writer Local Backend", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Personalized AI Email Writer Local Backend", version=VERSION, lifespan=lifespan)
     app.state.settings = runtime_settings
     app.state.account_manager = account_manager
     app.state.oauth_flows = {}
@@ -1021,6 +1015,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         active = account_manager.get_active_account()
         return {
             "status": "ok",
+            "version": app.version,
             "qwen": {
                 **qwen_avail,
                 "available": qwen_avail.get("preferred_ollama_model_available", False),
@@ -2462,7 +2457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "audience_type": audience_type,
             "resolution_meta": resolution_meta,
         }
-        with sqlite3.connect(acc_settings.sqlite_path) as connection:
+        with transaction(acc_settings.sqlite_path) as connection:
             connection.execute(
                 """
                 INSERT INTO pending_drafts (
@@ -3024,7 +3019,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 rp = store.get_recipient_profile(email)
                 if rp:
                     recipient_profiles_data[email.lower()] = rp.model_dump(mode="json")
-            with sqlite3.connect(acc_settings.sqlite_path) as connection:
+            with transaction(acc_settings.sqlite_path) as connection:
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS pending_drafts (
@@ -3116,7 +3111,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Serve the compiled SPA without allowing StaticFiles to intercept unknown
     # client-side routes (for example /workspace after OAuth callback).
-    frontend_dist = runtime_settings.local_user_data_dir.parent / "frontend" / "dist"
+    frontend_root = runtime_settings.project_root
+    if settings is not None:
+        # Isolated source apps may supply a frontend beside their data directory.
+        custom_root = runtime_settings.local_user_data_dir.parent
+        if (custom_root / "frontend" / "dist").is_dir():
+            frontend_root = custom_root
+    frontend_dist = frontend_root / "frontend" / "dist"
     assets_dir = frontend_dist / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")

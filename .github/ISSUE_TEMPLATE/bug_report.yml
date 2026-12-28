@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a reproducible problem with Proteus.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Do not include mailbox content, credentials, tokens, or private account data.
+  - type: input
+    id: version
+    attributes:
+      label: Proteus version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows version and installation type
+      placeholder: "Windows 11, installer or portable"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic examples and redact personal information.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include sanitized error messages if relevant.
+    validations:
+      required: true

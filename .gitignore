@@ -35,12 +35,17 @@ MANIFEST
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
-# PyInstaller build output (root level)
-build/
-dist/
-release/
-# But keep the final Proteus.exe at repo root
-!Proteus.exe
+# Windows release outputs and extracted portable bundles
+!Proteus.spec
+/release/
+/Proteus.exe
+/Proteus-Setup-*.exe
+/Proteus-Portable-*.zip
+/SHA256SUMS.txt
+/portable.flag
+/README-PORTABLE.txt
+/_internal/
+/assets/version_info.txt
 
 # Installer logs
 pip-log.txt
@@ -290,6 +295,11 @@ stop_proteus.bat
 # IDEA
 IDEA.md
 
-# EvidenceLens SQLite WAL sidecar files
+# SQLite journals and shared memory
 *.db-wal
 *.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.sqlite-wal
+*.sqlite-shm

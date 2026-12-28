@@ -1,6 +1,8 @@
 ; Proteus Windows Installer (Inno Setup 6)
 #define MyAppName "Proteus"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+#error Pass /DMyAppVersion from VERSION
+#endif
 #define MyAppPublisher "Proteus"
 #define MyAppURL "https://github.com/ChiragPrasad2006/proteus"
 #define MyAppExeName "Proteus.exe"
@@ -13,6 +15,8 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -20,13 +24,13 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\LICENSE
 OutputDir=..\release
-OutputBaseFilename=Proteus-Setup-{#MyAppVersion}
+OutputBaseFilename=Proteus-Setup-v{#MyAppVersion}-win64
 SetupIconFile=..\assets\proteus.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 WizardStyle=modern
 WizardImageFile=..\assets\wizard_sidebar.bmp
 WizardSmallImageFile=..\assets\wizard_small.bmp
-Compression=lzma
+Compression=lzma2/fast
 SolidCompression=yes
 
 [Languages]
@@ -36,12 +40,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Proteus\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\backend\*.py"; DestDir: "{app}\backend"; Flags: ignoreversion recursesubdirs; Excludes: "__pycache__\*"
-Source: "..\backend\fixtures\demo_sent_emails.json"; DestDir: "{app}\backend\fixtures"; Flags: ignoreversion
-Source: "..\frontend\dist\*"; DestDir: "{app}\frontend\dist"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\mcp_server\SKILL.md"; DestDir: "{app}\mcp_server"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
@@ -50,19 +50,3 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  DataDir: String;
-begin
-  if CurUninstallStep = usPostUninstall then
-  begin
-    DataDir := ExpandConstant('{app}\local_user_data');
-    if DirExists(DataDir) then
-    begin
-      if MsgBox('Do you also want to remove your local Proteus mailbox data and OAuth tokens in ' + DataDir + '?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        DelTree(DataDir, True, True, True);
-    end;
-  end;
-end;

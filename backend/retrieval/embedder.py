@@ -12,13 +12,7 @@ import numpy as np
 _MODEL_LOCK = threading.Lock()
 _SHARED_MODEL: Any | None = None
 
-# Set HF_HOME before importing sentence_transformers to keep cache on D: drive
-os.environ.setdefault("HF_HOME", str(Path("D:/huggingface_cache").expanduser().resolve()))
-
-try:
-    from sentence_transformers import SentenceTransformer
-except ImportError:  # pragma: no cover - optional at test time
-    SentenceTransformer = None  # type: ignore
+_BUNDLED_MODEL = Path(__file__).resolve().parents[2] / "models" / "all-MiniLM-L12-v2"
 
 
 class LocalEmbedder:
@@ -29,10 +23,9 @@ class LocalEmbedder:
     MAX_WORDPIECES = 256
 
     def __init__(self, cache_dir: Path | None = None) -> None:
-        if SentenceTransformer is None:
-            raise RuntimeError("sentence-transformers not installed")
-        self.cache_dir = cache_dir or Path(os.environ.get("HF_HOME", "D:/huggingface_cache"))
-        self._model: SentenceTransformer | None = None
+        self.cache_dir = cache_dir or Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface"))
+        self.model_dir = Path(os.environ.get("PROTEUS_EMBEDDING_DIR", _BUNDLED_MODEL))
+        self._model: Any | None = None
 
     def load(self) -> None:
         """Load and reuse the shared CPU model (keeps GPU VRAM free for Qwen)."""
@@ -41,9 +34,13 @@ class LocalEmbedder:
             return
         with _MODEL_LOCK:
             if _SHARED_MODEL is None:
+                from sentence_transformers import SentenceTransformer
+
+                local = self.model_dir.is_dir()
                 _SHARED_MODEL = SentenceTransformer(
-                    self.MODEL_NAME,
+                    str(self.model_dir) if local else self.MODEL_NAME,
                     device="cpu",
+                    local_files_only=local,
                     cache_folder=str(self.cache_dir),
                 )
             self._model = _SHARED_MODEL
@@ -54,8 +51,10 @@ class LocalEmbedder:
 
     def is_model_cached(self) -> bool:
         """Check if model files exist locally without triggering a download."""
-        hub_model_dir = self.cache_dir / "hub" / f"models--{self.MODEL_NAME.replace('/', '--')}"
-        return hub_model_dir.exists() and any(hub_model_dir.iterdir())
+        name = f"models--{self.MODEL_NAME.replace('/', '--')}"
+        return (self.model_dir / "model.safetensors").is_file() or any(
+            (base / name / "snapshots").is_dir() for base in (self.cache_dir, self.cache_dir / "hub")
+        )
 
     def encode(self, texts: list[str], normalize: bool = True) -> np.ndarray:
         """Encode texts to normalized float32 vectors."""
