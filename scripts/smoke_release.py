@@ -98,11 +98,14 @@ def backend(work, env, exe=EXE, *, portable=False):
                     time.sleep(0.5)
             require(health["status"] == "ok" and health["version"] == VERSION, "Wrong backend version")
             expected = (exe.parent if portable else work / "Proteus") / "local_user_data"
-            require(Path(health["local_user_data_dir"]) == expected, "Wrong data path")
+            # GitHub's Windows runner uses an 8.3 alias (RUNNER~1) for TEMP.
+            # Compare filesystem identities before seeding the disposable profile.
+            actual = Path(health["local_user_data_dir"])
+            require(actual.samefile(expected), f"Wrong data path: {actual} vs {expected}")
             require(health["sentence_transformer"]["cache_ready"], "Bundled MiniLM model missing")
             require(b'id="root"' in fetch("/"), "Missing SPA root")
             config = json.loads(fetch("/api/mcp/client-config"))
-            require(config["skill_md_content"].strip() and Path(config["command"]) == exe,
+            require(config["skill_md_content"].strip() and Path(config["command"]).samefile(exe),
                     "Missing bundled MCP contract or incorrect command")
             print(f"HTTP 200 /api/health (v{VERSION}), / and /api/mcp/client-config")
             # Only seed the disposable profile, after confirming the path above.
